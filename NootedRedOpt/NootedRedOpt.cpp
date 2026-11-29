@@ -1,5 +1,6 @@
 // NootedRedOpt.cpp
-// Standalone companion kext that applies 60Hz, 512MB UMA, and wake-state hints for Ryzen 7 7730U (0x15E7 / 0x1638).
+// Standalone companion kext that applies 60Hz, 512MB UMA, display connection, and wake-state hints
+// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe.
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -24,10 +25,12 @@ static IOPMPowerState kPowerStates[kNRedOptPowerStates] = {
     { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-static bool optSmooth60Hz    = false;
-static bool optVerboseLogs   = false;
-static bool optNoSleepFix    = false;
-static bool optAppliedTuning = false;
+static bool optSmooth60Hz      = false;
+static bool optVerboseLogs     = false;
+static bool optNoSleepFix      = false;
+static bool optNoPowerHints    = false;
+static bool optAppliedTuning   = false;
+static IORecursiveLock* gOptLock = nullptr;
 
 static UInt64 detectIgpuApertureMB(IOPCIDevice* pci) {
     if (pci == nullptr) {
@@ -48,14 +51,36 @@ static UInt64 detectIgpuApertureMB(IOPCIDevice* pci) {
     return maxApertureBytes / (1024ULL * 1024ULL);
 }
 
+static IOItemCount countActiveFramebufferConnections(IOFramebuffer* fb) {
+    if (fb == nullptr) {
+        return 0;
+    }
+
+    IOItemCount count = fb->getConnectionCount();
+    if (count == 0) {
+        count = 1;
+    }
+    return count;
+}
+
 static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+
     if (optAppliedTuning && !forceReapply) {
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
         return;
     }
 
     OSDictionary* matching = IOService::serviceMatching("IOFramebuffer");
     if (matching == nullptr) {
         SYSLOG("NRedOpt", "Failed to create IOFramebuffer matching dictionary");
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
         return;
     }
 
@@ -65,9 +90,13 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         if (optVerboseLogs) {
             DBGLOG("NRedOpt", "No IOFramebuffer services available yet");
         }
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
         return;
     }
 
+    bool matchedAnyIgpu = false;
     IOService* service = nullptr;
     while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
         IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
@@ -97,32 +126,46 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
             continue;
         }
 
+        matchedAnyIgpu = true;
         UInt64 apertureMB = detectIgpuApertureMB(matchedPci);
+        IOItemCount connCount = countActiveFramebufferConnections(fb);
 
-        matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
+        if (!optNoPowerHints) {
+            matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
+            matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", 512ULL, 64);
+        }
         matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
         matchedPci->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
 
         fb->setProperty("NRedOpt,60HzSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,InternalPanel60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,BacklightCurveSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
         fb->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
         fb->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
 
         if (optSmooth60Hz) {
-            uintptr_t currentAttr = 0;
-            if (fb->getAttributeForConnection(0, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
-                if (optVerboseLogs) {
-                    DBGLOG("NRedOpt", "iGPU 0x%04x FB %p conn 0 attr 'refr'=0x%lx aperture=%lluMB",
-                           matchedDeviceId, fb, currentAttr, apertureMB);
+            for (IOIndex idx = 0; idx < static_cast<IOIndex>(connCount); idx++) {
+                uintptr_t currentAttr = 0;
+                if (fb->getAttributeForConnection(idx, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
+                    if (optVerboseLogs) {
+                        DBGLOG("NRedOpt", "iGPU 0x%04x FB %p conn %u attr 'refr'=0x%lx aperture=%lluMB",
+                               matchedDeviceId, fb, static_cast<unsigned int>(idx), currentAttr, apertureMB);
+                    }
                 }
             }
         }
+    }
 
+    if (matchedAnyIgpu) {
         optAppliedTuning = true;
     }
 
     iter->release();
+
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
 }
 
 void nredOptProcessKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t) {
@@ -134,16 +177,25 @@ bool NRedOptService::init(OSDictionary* dictionary) {
         return false;
     }
 
-    optSmooth60Hz  = checkKernelArgument("-NRedOptSmooth");
-    optVerboseLogs = checkKernelArgument("-NRedOptVerbose");
-    optNoSleepFix  = checkKernelArgument("-NRedOptNoSleepFix");
+    if (gOptLock == nullptr) {
+        gOptLock = IORecursiveLockAlloc();
+    }
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt (smooth60Hz=%d, verbose=%d, sleepFix=%d)",
-           optSmooth60Hz ? 1 : 0, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1);
+    optSmooth60Hz   = checkKernelArgument("-NRedOptSmooth");
+    optVerboseLogs  = checkKernelArgument("-NRedOptVerbose");
+    optNoSleepFix   = checkKernelArgument("-NRedOptNoSleepFix");
+    optNoPowerHints = checkKernelArgument("-NRedOptNoPowerHints");
+
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt (smooth60Hz=%d, verbose=%d, sleepFix=%d, powerHints=%d)",
+           optSmooth60Hz ? 1 : 0, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1, optNoPowerHints ? 0 : 1);
     return true;
 }
 
 void NRedOptService::free() {
+    if (gOptLock != nullptr) {
+        IORecursiveLockFree(gOptLock);
+        gOptLock = nullptr;
+    }
     super::free();
 }
 
