@@ -33,11 +33,13 @@ if not os.isfile(lilu_start_src) then
     raise("Found Headers/kern_api.hpp at " .. lilu_inc_root .. ", but missing " .. lilu_start_src)
 end
 
--- Resolve SDK path for x86_64 kernel/IOKit headers
+-- Resolve SDK path using standard Lua pcall + os.iorun (xmake's try() is only in runtime scripts)
 local sysroot = os.getenv("SDKROOT")
 if not sysroot or sysroot == "" then
-    local sdk_out = try { function() return os.iorun("xcrun --sdk macosx --show-sdk-path") end }
-    if sdk_out then
+    local ok, sdk_out = pcall(function()
+        return os.iorun("xcrun --sdk macosx --show-sdk-path")
+    end)
+    if ok and sdk_out and sdk_out:trim() ~= "" then
         sysroot = sdk_out:trim()
     end
 end
