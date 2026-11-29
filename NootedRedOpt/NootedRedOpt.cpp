@@ -649,7 +649,7 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         }
         gApplyCount++;
         syncServiceStatusNode();
-        if (gActiveFeatureMask != kFeatNone && checkKernelArgument("-NRedOptRegistrySync")) {
+        if (gActiveFeatureMask != kFeatNone) {
             scheduleAsyncRegistrySync(true);
         }
         return;
@@ -658,7 +658,7 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
     applyTokenExpressionLocked(expr, additive);
     gApplyCount++;
     syncServiceStatusNode();
-    if (gActiveFeatureMask != kFeatNone && checkKernelArgument("-NRedOptRegistrySync")) {
+    if (gActiveFeatureMask != kFeatNone) {
         scheduleAsyncRegistrySync(true);
     }
 }
@@ -1146,11 +1146,9 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         IORecursiveLockUnlock(gOptLock);
     }
 
-    // Only touch IOKit registry on a detached kernel thread when explicitly requested
-    // via -NRedOptRegistrySync; never synchronously during boot or sysctl writes.
-    if (checkKernelArgument("-NRedOptRegistrySync")) {
-        scheduleAsyncRegistrySync(forceReapply);
-    }
+    // Run non-blocking PCI/GPU detection on a detached kernel thread so sysctl writes
+    // and WindowServer rendering never stall.
+    scheduleAsyncRegistrySync(forceReapply);
 }
 void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
     if (gOptLock != nullptr) {
@@ -1168,7 +1166,9 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
 
     if (!skipScan) {
         if (gActiveFeatureMask != kFeatNone) {
-        applyFramebufferAndIgpuHints(false);
+        if (gActiveFeatureMask != kFeatNone) {
+        scheduleAsyncRegistrySync(false);
+    }
     }
     }
 }
