@@ -68,23 +68,37 @@ target("NootedRedOpt")
             end
         end
 
-        -- 3. Query active Xcode macOS SDK via xcrun and add Kernel.framework + IOKit.framework headers
-        local ok, sdkroot = pcall(os.iorun, "xcrun --sdk macosx --show-sdk-path")
-        if ok and sdkroot then
-            sdkroot = sdkroot:trim()
-            local kfw = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/Headers")
-            local kfw_priv = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/PrivateHeaders")
-            local iofw = path.join(sdkroot, "System/Library/Frameworks/IOKit.framework/Headers")
-            if os.isdir(kfw) then
-                target:add("sysincludedirs", kfw)
+        -- 3. Add Kernel.framework and IOKit.framework headers from the Xcode macOS 26.5 SDK
+        local sdk_candidates = {
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        }
+        try {
+            function ()
+                local out = os.iorun("xcrun --sdk macosx --show-sdk-path")
+                if out and #out:trim() > 0 then
+                    table.insert(sdk_candidates, 1, out:trim())
+                end
             end
-            if os.isdir(kfw_priv) then
-                target:add("sysincludedirs", kfw_priv)
+        }
+
+        for _, sdkroot in ipairs(sdk_candidates) do
+            if os.isdir(sdkroot) then
+                local kfw = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/Headers")
+                local kfw_priv = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/PrivateHeaders")
+                local iofw = path.join(sdkroot, "System/Library/Frameworks/IOKit.framework/Headers")
+                if os.isdir(kfw) then
+                    target:add("sysincludedirs", kfw)
+                end
+                if os.isdir(kfw_priv) then
+                    target:add("sysincludedirs", kfw_priv)
+                end
+                if os.isdir(iofw) then
+                    target:add("sysincludedirs", iofw)
+                end
+                target:add("cxflags", "-F" .. path.join(sdkroot, "System/Library/Frameworks"), { force = true })
+                break
             end
-            if os.isdir(iofw) then
-                target:add("sysincludedirs", iofw)
-            end
-            target:add("cxflags", "-F" .. path.join(sdkroot, "System/Library/Frameworks"), { force = true })
         end
 
         -- 4. Also check /Library/Developer/KDKs/*.kdk if installed
