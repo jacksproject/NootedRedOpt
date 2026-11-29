@@ -1,5 +1,6 @@
 // NootedRedOpt.hpp
 // Standalone Lilu companion kext for NootedRed on macOS Tahoe (Darwin 25)
+// Copyright (c) 2026 Shahin Sharkar
 
 #pragma once
 

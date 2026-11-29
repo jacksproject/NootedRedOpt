@@ -1,5 +1,6 @@
 // NootedRedOpt.cpp
 // Standalone companion kext that applies 60Hz, 512MB UMA, and wake-state hints for Ryzen 7 7730U (0x15E7 / 0x1638).
+// Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
 

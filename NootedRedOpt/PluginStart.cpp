@@ -1,5 +1,6 @@
 // PluginStart.cpp
 // Lilu plugin entry point for standalone NootedRedOpt
+// Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
 

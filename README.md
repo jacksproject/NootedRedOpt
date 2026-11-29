@@ -29,3 +29,7 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 * `-NRedOptNoSleepFix` — Disable wake-time property re-verification on `setPowerState`.
 * `-NRedOptVerbose` — Enable verbose debug logging (including BAR aperture MB and refresh attributes).
 * `-NRedOptOff` — Disable `NootedRedOpt` at startup.
+
+## License
+
+Copyright (c) 2026 Shahin Sharkar. Licensed under the MIT License.
