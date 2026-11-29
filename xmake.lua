@@ -33,14 +33,19 @@ if not os.isfile(lilu_start_src) then
     raise("Found Headers/kern_api.hpp at " .. lilu_inc_root .. ", but missing " .. lilu_start_src)
 end
 
--- Resolve SDK path using standard Lua pcall + os.iorun (xmake's try() is only in runtime scripts)
+-- Resolve SDK path directly from SDKROOT or standard Xcode/CommandLineTools SDK paths
+-- without calling Lua globals/functions blocked in xmake's restricted main-chunk sandbox
 local sysroot = os.getenv("SDKROOT")
 if not sysroot or sysroot == "" then
-    local ok, sdk_out = pcall(function()
-        return os.iorun("xcrun --sdk macosx --show-sdk-path")
-    end)
-    if ok and sdk_out and sdk_out:trim() ~= "" then
-        sysroot = sdk_out:trim()
+    local sdk_paths = {
+        "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk",
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"
+    }
+    for _, sp in ipairs(sdk_paths) do
+        if os.isdir(sp) then
+            sysroot = sp
+            break
+        end
     end
 end
 
