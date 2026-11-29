@@ -1,6 +1,6 @@
 // NootedRedOpt.cpp
 // Standalone companion kext that applies 60Hz, 512MB UMA, display connection, and wake-state hints
-// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe.
+// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe, with an IORegistry status node.
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -25,12 +25,18 @@ static IOPMPowerState kPowerStates[kNRedOptPowerStates] = {
     { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-static bool optSmooth60Hz      = false;
-static bool optVerboseLogs     = false;
-static bool optNoSleepFix      = false;
-static bool optNoPowerHints    = false;
-static bool optAppliedTuning   = false;
+static bool optSmooth60Hz        = false;
+static bool optVerboseLogs       = false;
+static bool optNoSleepFix        = false;
+static bool optNoPowerHints      = false;
+static bool optAppliedTuning     = false;
+static UInt32 gMatchedDeviceId   = 0;
+static UInt64 gDetectedAperture  = 0;
+static IOItemCount gConnCount    = 0;
+static UInt64 gApplyCount        = 0;
+static UInt64 gWakeCount         = 0;
 static IORecursiveLock* gOptLock = nullptr;
+static NRedOptService* gService  = nullptr;
 
 static UInt64 detectIgpuApertureMB(IOPCIDevice* pci) {
     if (pci == nullptr) {
@@ -63,12 +69,26 @@ static IOItemCount countActiveFramebufferConnections(IOFramebuffer* fb) {
     return count;
 }
 
+static void syncServiceStatusNode() {
+    if (gService != nullptr) {
+        gService->updateStatusNode(
+            optAppliedTuning,
+            gMatchedDeviceId,
+            gDetectedAperture,
+            gConnCount,
+            gApplyCount,
+            gWakeCount
+        );
+    }
+}
+
 static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
 
     if (optAppliedTuning && !forceReapply) {
+        syncServiceStatusNode();
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
         }
@@ -90,6 +110,7 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         if (optVerboseLogs) {
             DBGLOG("NRedOpt", "No IOFramebuffer services available yet");
         }
+        syncServiceStatusNode();
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
         }
@@ -130,6 +151,10 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         UInt64 apertureMB = detectIgpuApertureMB(matchedPci);
         IOItemCount connCount = countActiveFramebufferConnections(fb);
 
+        gMatchedDeviceId  = matchedDeviceId;
+        gDetectedAperture = apertureMB;
+        gConnCount        = connCount;
+
         if (!optNoPowerHints) {
             matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", 512ULL, 64);
@@ -159,8 +184,10 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
 
     if (matchedAnyIgpu) {
         optAppliedTuning = true;
+        gApplyCount++;
     }
 
+    syncServiceStatusNode();
     iter->release();
 
     if (gOptLock != nullptr) {
@@ -170,6 +197,64 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
 
 void nredOptProcessKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t) {
     applyFramebufferAndIgpuHints(false);
+}
+
+void NRedOptService::updateStatusNode(bool igpuMatched, UInt32 deviceId, UInt64 apertureMB, IOItemCount connections, UInt64 applyCount, UInt64 wakeCount) {
+    OSDictionary* statusDict = OSDictionary::withCapacity(10);
+    if (statusDict == nullptr) {
+        return;
+    }
+
+    OSString* versionStr = OSString::withCString(xStringify(MODULE_VERSION));
+    if (versionStr != nullptr) {
+        statusDict->setObject("Version", versionStr);
+        versionStr->release();
+    }
+
+    statusDict->setObject("Active", igpuMatched ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("Smooth60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("SleepFixEnabled", optNoSleepFix ? kOSBooleanFalse : kOSBooleanTrue);
+    statusDict->setObject("PowerHintsEnabled", optNoPowerHints ? kOSBooleanFalse : kOSBooleanTrue);
+    statusDict->setObject("VerboseLogging", optVerboseLogs ? kOSBooleanTrue : kOSBooleanFalse);
+
+    OSNumber* devNum = OSNumber::withNumber(static_cast<UInt64>(deviceId), 32);
+    if (devNum != nullptr) {
+        statusDict->setObject("MatchedDeviceID", devNum);
+        devNum->release();
+    }
+
+    OSNumber* vramNum = OSNumber::withNumber(512ULL, 64);
+    if (vramNum != nullptr) {
+        statusDict->setObject("VRAMBudgetMB", vramNum);
+        vramNum->release();
+    }
+
+    OSNumber* apNum = OSNumber::withNumber(apertureMB, 64);
+    if (apNum != nullptr) {
+        statusDict->setObject("DetectedApertureMB", apNum);
+        apNum->release();
+    }
+
+    OSNumber* connNum = OSNumber::withNumber(static_cast<UInt64>(connections), 64);
+    if (connNum != nullptr) {
+        statusDict->setObject("ConnectionCount", connNum);
+        connNum->release();
+    }
+
+    OSNumber* applyNum = OSNumber::withNumber(applyCount, 64);
+    if (applyNum != nullptr) {
+        statusDict->setObject("ApplyCount", applyNum);
+        applyNum->release();
+    }
+
+    OSNumber* wakeNum = OSNumber::withNumber(wakeCount, 64);
+    if (wakeNum != nullptr) {
+        statusDict->setObject("WakeReapplyCount", wakeNum);
+        wakeNum->release();
+    }
+
+    setProperty("NRedOptStatus", statusDict);
+    statusDict->release();
 }
 
 bool NRedOptService::init(OSDictionary* dictionary) {
@@ -211,6 +296,16 @@ bool NRedOptService::start(IOService* provider) {
         return false;
     }
 
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+    gService = this;
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+
+    updateStatusNode(optAppliedTuning, gMatchedDeviceId, gDetectedAperture, gConnCount, gApplyCount, gWakeCount);
+
     PMinit();
     provider->joinPMtree(this);
     registerPowerDriver(this, kPowerStates, kNRedOptPowerStates);
@@ -237,6 +332,13 @@ bool NRedOptService::start(IOService* provider) {
 
 IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOService* whatDevice) {
     if (powerStateOrdinal == kNRedOptPowerStateOn && !optNoSleepFix) {
+        if (gOptLock != nullptr) {
+            IORecursiveLockLock(gOptLock);
+        }
+        gWakeCount++;
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
         if (optVerboseLogs) {
             DBGLOG("NRedOpt", "System wake detected; re-verifying iGPU and framebuffer properties");
         }
@@ -246,6 +348,16 @@ IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOServic
 }
 
 void NRedOptService::stop(IOService* provider) {
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+    if (gService == this) {
+        gService = nullptr;
+    }
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+
     PMstop();
     super::stop(provider);
 }

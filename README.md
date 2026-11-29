@@ -23,6 +23,24 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 2. Add `NootedRedOpt.kext` to `config.plist` under `Kernel -> Add` **after** `Lilu.kext` and `NootedRed.kext`.
 3. Set `MinKernel` to `25.0.0` (macOS Tahoe) if scoping to Darwin 25.
 
+## Inspecting Status in IORegistry
+
+`NRedOptService` publishes a structured `NRedOptStatus` dictionary directly on its IORegistry service node:
+
+```bash
+ioreg -r -c NRedOptService -l
+```
+
+Reported keys inside `NRedOptStatus`:
+* `Version` — Kext module version string (`1.0.0`)
+* `Active` — `Yes` once an AMD `0x15E7` / `0x1638` framebuffer has been matched and configured
+* `MatchedDeviceID` — Detected PCI Device ID (`0x15e7` / `5607` or `0x1638` / `5688`)
+* `VRAMBudgetMB` — Target UMA budget hint (`512`)
+* `DetectedApertureMB` — Largest detected PCI BAR aperture in MB
+* `ConnectionCount` — Active display connections inspected on `IOFramebuffer`
+* `Smooth60Hz` / `SleepFixEnabled` / `PowerHintsEnabled` / `VerboseLogging` — Active boot-arg states
+* `ApplyCount` / `WakeReapplyCount` — Initial apply and post-wake re-verification counters
+
 ## Boot Arguments
 
 * `-NRedOptSmooth` — Enable 60Hz framebuffer attribute inspection across connections, internal panel 60Hz hints, and smooth backlight curve tags.
