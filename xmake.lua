@@ -178,6 +178,3 @@ target("NootedRedOpt")
         os.cp("NootedRedOpt/Info.plist", path.join(contents_dir, "Info.plist"))
         os.cp(target:targetfile(), path.join(macos_dir, "NootedRedOpt"))
     end)
-```[span_1](start_span)[span_1](end_span)
-
-http://googleusercontent.com/lmdx_content/dsOycijysBNqDlspUoecihVbpddDPdBBTFFJTmlTJjbiZQCxtXECwuftYRUMJsyXLnEIyrnuVjBvGgyLqjUNPZtTpMsLZdzXryMBcVKJEXRYlZVJioRAPKCJiMqJPJoIMfvibsBQsXbQewikqqfkTavkjDVPkwtDCrlPaRWLxxudJeIpkyLhnJdrNUjOmqoBBiUHEgoLZsepTFCMkTiHYuaqviMdscYZNDwKAhUeLQmgmEILpFEnaYiJBTHQKogwdFKqJYvWvYvXiMRWqNKdxxZzMYyJYZZAmOmeCKnRVSLuhSXInBUGeeWLoXDgXwnmchMbSSTMBQjczvflLBSkexXhQujtMQCVsvxUTxSwIdwFkjKiZeJERceOuWnfDSQbsdtwFkVUgCzaIPzzDESqUIHbYCOGUfDODQGWWHygzsBCPrBzEkTKGLYdmOFTlUCXdKik1096369
