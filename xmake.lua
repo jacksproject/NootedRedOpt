@@ -23,24 +23,7 @@ target("NootedRedOpt")
         "Lilu/Lilu"
     )
 
-    -- Acidanthera's MacKernelSDK identifies itself via __MACKERNELSDK__ / MACKERNELSDK_VERSION
-    -- and provides kernel/IOKit headers without PCIDriverKit/IOPCIDevice.h.
-    add_defines(
-        "__PCIDRIVERKIT_IOPCIDEVICE_H__",
-        "__MACKERNELSDK__",
-        "MACKERNELSDK_VERSION=1",
-        "KERNEL",
-        "KERNEL_PRIVATE",
-        "DRIVER_PRIVATE",
-        "APPLE",
-        "NeXT",
-        "PRODUCT_NAME=NootedRedOpt",
-        "MODULE_VERSION=1.0.0",
-        "LILU_KEXT_VERSION=1.7.3"
-    )
-
     on_config(function (target)
-        -- 1. Locate Lilu headers dynamically
         for _, p in ipairs({
             "Lilu/Headers/kern_api.hpp",
             "Lilu/Lilu/Headers/kern_api.hpp",
@@ -52,7 +35,6 @@ target("NootedRedOpt")
             end
         end
 
-        -- 2. Locate MacKernelSDK Kernel and IOKit headers dynamically (excluding PCIDriverKit)
         local mksdk_candidates = {
             "MacKernelSDK/Headers",
             "MacKernelSDK/MacKernelSDK/Headers",
@@ -74,7 +56,6 @@ target("NootedRedOpt")
             end
         end
 
-        -- 3. Add Kernel.framework and IOKit.framework headers from the Xcode macOS SDK
         local sdk_candidates = {
             "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
@@ -108,7 +89,6 @@ target("NootedRedOpt")
             end
         end
 
-        -- 4. Also check /Library/Developer/KDKs/*.kdk if installed
         local kdks = os.dirs("/Library/Developer/KDKs/*.kdk")
         if kdks and #kdks > 0 then
             table.sort(kdks)
@@ -132,9 +112,20 @@ target("NootedRedOpt")
         "-Wno-deprecated-declarations",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
+        "-D__PCIDRIVERKIT_IOPCIDEVICE_H__",
+        "-D__MACKERNELSDK__",
+        "-DMACKERNELSDK_VERSION=1",
+        "-DKERNEL",
+        "-DKERNEL_PRIVATE",
+        "-DDRIVER_PRIVATE",
+        "-DAPPLE",
+        "-DNeXT",
+        "-DPRODUCT_NAME=NootedRedOpt",
+        "-DMODULE_VERSION=1.0.0",
+        "-DLILU_KEXT_VERSION=1.7.3",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
         "-DDEBUG=1",
-        { modes = { "debug" } }
+        { modes = { "debug" }, force = true }
     )
     add_cxflags(
         "-mkernel",
@@ -144,9 +135,20 @@ target("NootedRedOpt")
         "-Wno-deprecated-declarations",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
+        "-D__PCIDRIVERKIT_IOPCIDEVICE_H__",
+        "-D__MACKERNELSDK__",
+        "-DMACKERNELSDK_VERSION=1",
+        "-DKERNEL",
+        "-DKERNEL_PRIVATE",
+        "-DDRIVER_PRIVATE",
+        "-DAPPLE",
+        "-DNeXT",
+        "-DPRODUCT_NAME=NootedRedOpt",
+        "-DMODULE_VERSION=1.0.0",
+        "-DLILU_KEXT_VERSION=1.7.3",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
         "-DNDEBUG=1",
-        { modes = { "release" } }
+        { modes = { "release" }, force = true }
     )
 
     add_ldflags(
