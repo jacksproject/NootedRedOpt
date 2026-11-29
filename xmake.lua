@@ -62,10 +62,8 @@ target("NootedRedOpt")
         {public = true}
     )
 
-    add_files(
-        "NootedRedOpt/NootedRedOpt.cpp",
-        lilu_start_src
-    )
+    -- In Lilu plugins, kern_start.cpp already defines ADDPR(config); compile NootedRedOpt.cpp as the plugin source
+    add_files("NootedRedOpt/NootedRedOpt.cpp")
 
     add_defines(
         "PRODUCT_NAME=NootedRedOpt",
