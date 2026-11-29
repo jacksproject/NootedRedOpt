@@ -15,13 +15,30 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
+    -- Include Lilu headers and MacKernelSDK headers across common layout locations
     add_includedirs(
         "NootedRedOpt",
-        "Lilu/Lilu/Headers",
+        "Lilu",
         "Lilu/Headers",
+        "Lilu/Lilu",
+        "Lilu/Lilu/Headers",
         "MacKernelSDK",
         "MacKernelSDK/Headers"
     )
+
+    -- Fallback: detect Lilu headers dynamically if nested under another path
+    on_config(function (target)
+        local candidates = {
+            "Lilu/Headers/kern_api.hpp",
+            "Lilu/Lilu/Headers/kern_api.hpp",
+            "../Lilu/Headers/kern_api.hpp"
+        }
+        for _, p in ipairs(candidates) do
+            if os.isfile(p) then
+                target:add("includedirs", path.directory(path.directory(p)))
+            end
+        end
+    end)
 
     add_cxflags(
         "-mkernel",
