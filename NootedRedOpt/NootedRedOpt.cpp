@@ -1123,11 +1123,16 @@ static void syncServiceStatusNode() {
 
 static void applyRegistryHintsWorker(void* arg, wait_result_t) {
     bool forceReapply = (arg != nullptr);
+    bool allowRegistryProps = checkKernelArgument("-NRedOptApplyRegistryProps");
+
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
 
     if (gActiveFeatureMask == kFeatNone) {
+        if (allowRegistryProps) {
+            clearDisabledFeaturePropertiesLocked();
+        }
         gAccelNodeCount = 0;
         optAppliedAccel = false;
         optAppliedTuning = false;
@@ -1138,33 +1143,86 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         return;
     }
 
-    // Read PCI / framebuffer / accelerator info safely on a dedicated kernel thread
-    // without holding gOptLock across IOKit matching or mutating live IOFramebuffer/IOAccelerator
-    // properties while WindowServer is active.
-    OSDictionary* matching = IOService::serviceMatching("IOPCIDevice");
-    if (matching != nullptr) {
-        OSIterator* iter = IOService::getMatchingServices(matching);
-        matching->release();
+    UInt64 startUs = getCurrentTimeMicros();
+    UInt32 snapMask = gActiveFeatureMask;
+    bool snapSmooth = optSmooth60Hz;
+    bool snapMetal = optMetalSafe;
+    bool snapGfxAccel = optGfxAccelHints;
+    bool snapPower = optPowerHints;
+    bool snapThermal = optThermalMgmt;
+    bool snapFastBoot = optFastBoot;
+    bool snapAmoled = optAmoledColor;
+    bool snapBattery = optBatterySave;
+    bool snapGfxHacks = optGfxHacks;
+    bool snapVerbose = optVerboseLogs;
+    bool snapFilterVen = optFilterSubVendor;
+    UInt16 snapTargetVen = optTargetSubVendor;
+    bool snapFilterSys = optFilterSubSystem;
+    UInt16 snapTargetSys = optTargetSubSystem;
+
+    // Release gOptLock before performing IOKit matching or registry property updates
+    // on this detached kernel thread so sysctl/UI locks never contend with WindowServer.
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+
+    IOPCIDevice* matchedPci = nullptr;
+    IOFramebuffer* matchedFb = nullptr;
+    UInt32 devId = 0;
+    UInt16 subVen = 0;
+    UInt16 subSys = 0;
+    UInt64 apertureMB = 0;
+    IOItemCount connCount = 0;
+    UInt64 tunedAccels = 0;
+
+    OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
+    if (fbMatch != nullptr) {
+        OSIterator* iter = IOService::getMatchingServices(fbMatch);
+        fbMatch->release();
         if (iter != nullptr) {
             IOService* service = nullptr;
             while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-                IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, service);
+                IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
+                if (fb == nullptr) {
+                    continue;
+                }
+
+                UInt32 curDev = 0;
+                UInt16 curVen = 0;
+                UInt16 curSys = 0;
+                IOPCIDevice* pci = findAmdRenoirParentPci(fb, curDev, curVen, curSys);
                 if (pci == nullptr) {
                     continue;
                 }
-                UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
-                UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
-                if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
-                    UInt16 subVen = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
-                    UInt16 subSys = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
-                    if (!passesBoardFilter(device, subVen, subSys, false)) {
-                        continue;
+
+                if (snapFilterVen && curVen != snapTargetVen) {
+                    if (snapVerbose) {
+                        DBGLOG("NRedOpt", "Async skip AMD iGPU 0x%04x: subvendor 0x%04x != target 0x%04x",
+                               curDev, curVen, snapTargetVen);
                     }
-                    gMatchedDeviceId = device;
-                    gMatchedSubVendor = subVen;
-                    gMatchedSubSystem = subSys;
-                    gDetectedAperture = detectIgpuApertureMB(pci);
-                    optAppliedTuning = true;
+                    continue;
+                }
+                if (snapFilterSys && curSys != snapTargetSys) {
+                    if (snapVerbose) {
+                        DBGLOG("NRedOpt", "Async skip AMD iGPU 0x%04x: subsystem 0x%04x != target 0x%04x",
+                               curDev, curSys, snapTargetSys);
+                    }
+                    continue;
+                }
+
+                matchedPci = pci;
+                matchedFb = fb;
+                devId = curDev;
+                subVen = curVen;
+                subSys = curSys;
+                apertureMB = detectIgpuApertureMB(pci);
+                connCount = countActiveFramebufferConnections(fb);
+
+                if (allowRegistryProps) {
+                    populatePciAndFramebufferProperties(pci, fb, devId, subVen, subSys, apertureMB, connCount);
+                }
+
+                if (snapFastBoot) {
                     break;
                 }
             }
@@ -1172,7 +1230,104 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         }
     }
 
+    if (matchedPci == nullptr) {
+        OSDictionary* pciMatch = IOService::serviceMatching("IOPCIDevice");
+        if (pciMatch != nullptr) {
+            OSIterator* iter = IOService::getMatchingServices(pciMatch);
+            pciMatch->release();
+            if (iter != nullptr) {
+                IOService* service = nullptr;
+                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+                    IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, service);
+                    if (pci == nullptr) {
+                        continue;
+                    }
+                    UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
+                    UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
+                    if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
+                        UInt16 curVen = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
+                        UInt16 curSys = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
+                        if (snapFilterVen && curVen != snapTargetVen) {
+                            continue;
+                        }
+                        if (snapFilterSys && curSys != snapTargetSys) {
+                            continue;
+                        }
+                        matchedPci = pci;
+                        devId = device;
+                        subVen = curVen;
+                        subSys = curSys;
+                        apertureMB = detectIgpuApertureMB(pci);
+                        break;
+                    }
+                }
+                iter->release();
+            }
+        }
+    }
+
+    if (allowRegistryProps && snapGfxAccel && snapMask != kFeatNone) {
+        OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
+        if (accelMatch != nullptr) {
+            OSIterator* iter = IOService::getMatchingServices(accelMatch);
+            accelMatch->release();
+            if (iter != nullptr) {
+                IOService* service = nullptr;
+                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+                    UInt32 curDev = 0;
+                    UInt16 curVen = 0;
+                    UInt16 curSys = 0;
+                    IOPCIDevice* pci = findAmdRenoirParentPci(service, curDev, curVen, curSys);
+                    if (pci == nullptr) {
+                        continue;
+                    }
+                    if (snapFilterVen && curVen != snapTargetVen) {
+                        continue;
+                    }
+                    if (snapFilterSys && curSys != snapTargetSys) {
+                        continue;
+                    }
+                    populateAcceleratorNodeProperties(service, curDev, apertureMB);
+                    tunedAccels++;
+                    if (snapFastBoot) {
+                        break;
+                    }
+                }
+                iter->release();
+            }
+        }
+    }
+
     (void)forceReapply;
+    (void)snapSmooth;
+    (void)snapMetal;
+    (void)snapPower;
+    (void)snapThermal;
+    (void)snapAmoled;
+    (void)snapBattery;
+    (void)snapGfxHacks;
+
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+
+    if (allowRegistryProps && gActiveFeatureMask != kFeatNone) {
+        clearDisabledFeaturePropertiesLocked();
+    }
+
+    if (matchedPci != nullptr) {
+        gMatchedDeviceId = devId;
+        gMatchedSubVendor = subVen;
+        gMatchedSubSystem = subSys;
+        gDetectedAperture = apertureMB;
+        gConnCount = connCount;
+        optAppliedTuning = true;
+    }
+    if (allowRegistryProps && snapGfxAccel) {
+        gAccelNodeCount = tunedAccels;
+        optAppliedAccel = (tunedAccels > 0);
+    }
+    gBootApplyUs = getCurrentTimeMicros() - startUs;
     syncServiceStatusNode();
 
     if (gOptLock != nullptr) {
