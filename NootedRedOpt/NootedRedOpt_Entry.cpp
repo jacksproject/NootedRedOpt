@@ -1,6 +1,6 @@
 // NootedRedOpt_Entry.cpp
-// Provides standard XNU kmod_info / OSKextStart / OSKextStop entry points
-// and forwards plugin registration to Lilu's plugin_start.hpp without
+// Standard XNU kmod_info / OSKextStart / OSKextStop entry points
+// forwarding plugin registration to Lilu's plugin_start.hpp without
 // duplicating ADDPR(config).
 
 #include <Headers/plugin_start.hpp>
