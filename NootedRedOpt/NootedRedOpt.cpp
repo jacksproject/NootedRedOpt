@@ -1,8 +1,8 @@
 // NootedRedOpt.cpp
-// Standalone companion kext that applies 60Hz, 512MB UMA, display connection, and wake-state hints
-// for AMD Ryzen 7 7730U (Renoir / Green Sardine 0x15E7 / 0x1638) on macOS Tahoe, exposing both
-// an IORegistry status node (NRedOptStatus) and a read-only sysctl node (debug.nredopt),
-// with optional PCI subsystem vendor/device filtering (-NRedOptSubVendor= / -NRedOptSubSystem=).
+// Standalone companion kext that applies 60Hz, 512MB UMA, IOAccelerator/Metal, display connection,
+// and wake-state smoothness hints for AMD Ryzen 7 7730U (Renoir / Green Sardine 0x15E7 / 0x1638)
+// on macOS Tahoe, exposing both an IORegistry status node (NRedOptStatus) and a read-only sysctl node
+// (debug.nredopt), with optional PCI subsystem vendor/device filtering.
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -33,6 +33,7 @@ static bool optVerboseLogs       = false;
 static bool optNoSleepFix        = false;
 static bool optNoPowerHints      = false;
 static bool optMetalSafe         = false;
+static bool optNoGfxAccelHints   = false;
 static bool optAppliedTuning     = false;
 
 static bool optFilterSubVendor   = false;
@@ -45,6 +46,7 @@ static UInt16 gMatchedSubVendor  = 0;
 static UInt16 gMatchedSubSystem  = 0;
 static UInt64 gDetectedAperture  = 0;
 static IOItemCount gConnCount    = 0;
+static UInt64 gAccelNodeCount    = 0;
 static UInt64 gApplyCount        = 0;
 static UInt64 gWakeCount         = 0;
 static UInt64 gKextHookHits      = 0;
@@ -52,7 +54,7 @@ static UInt64 gFilteredSkips     = 0;
 static IORecursiveLock* gOptLock = nullptr;
 static NRedOptService* gService  = nullptr;
 
-static char gSysctlStatusBuf[480] = "version=1.0.0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 smooth60=0 metalsafe=0 sleepfix=1 powerhints=1 hooks=0 skipped=0 applies=0 wakes=0";
+static char gSysctlStatusBuf[540] = "version=1.0.0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 gfx_accel=1 smooth60=0 metalsafe=0 sleepfix=1 powerhints=1 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static const char* amdAsicNameForDevice(UInt32 deviceId) {
@@ -169,7 +171,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u smooth60=%d metalsafe=%d sleepfix=%d powerhints=%d hooks=%llu skipped=%llu applies=%llu wakes=%llu",
+        "version=%s active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu gfx_accel=%d smooth60=%d metalsafe=%d sleepfix=%d powerhints=%d hooks=%llu skipped=%llu applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
         optAppliedTuning ? 1 : 0,
         amdAsicNameForDevice(gMatchedDeviceId),
@@ -180,6 +182,8 @@ static void refreshSysctlSnapshot() {
         kRyzenUmaBudgetMB,
         gDetectedAperture,
         static_cast<unsigned int>(gConnCount),
+        gAccelNodeCount,
+        optNoGfxAccelHints ? 0 : 1,
         optSmooth60Hz ? 1 : 0,
         optMetalSafe ? 1 : 0,
         optNoSleepFix ? 0 : 1,
@@ -222,6 +226,112 @@ static IOItemCount countActiveFramebufferConnections(IOFramebuffer* fb) {
     return count;
 }
 
+static IOPCIDevice* findAmdRenoirParentPci(IORegistryEntry* leaf, UInt32& outDeviceId, UInt16& outSubVendor, UInt16& outSubSystem) {
+    IORegistryEntry* entry = leaf ? leaf->getParentEntry(gIOServicePlane) : nullptr;
+    while (entry != nullptr) {
+        IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, entry);
+        if (pci != nullptr) {
+            UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
+            UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
+            if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
+                outDeviceId  = device;
+                outSubVendor = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
+                outSubSystem = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
+                return pci;
+            }
+        }
+        entry = entry->getParentEntry(gIOServicePlane);
+    }
+    return nullptr;
+}
+
+static bool passesBoardFilter(UInt32 deviceId, UInt16 subVendorId, UInt16 subSystemId, bool countSkip) {
+    if (optFilterSubVendor && subVendorId != optTargetSubVendor) {
+        if (countSkip) {
+            gFilteredSkips++;
+            if (optVerboseLogs) {
+                DBGLOG("NRedOpt", "Skipping AMD iGPU 0x%04x: subvendor 0x%04x != target 0x%04x",
+                       deviceId, subVendorId, optTargetSubVendor);
+            }
+        }
+        return false;
+    }
+
+    if (optFilterSubSystem && subSystemId != optTargetSubSystem) {
+        if (countSkip) {
+            gFilteredSkips++;
+            if (optVerboseLogs) {
+                DBGLOG("NRedOpt", "Skipping AMD iGPU 0x%04x: subsystem 0x%04x != target 0x%04x",
+                       deviceId, subSystemId, optTargetSubSystem);
+            }
+        }
+        return false;
+    }
+
+    return true;
+}
+
+static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB) {
+    if (optNoGfxAccelHints) {
+        return 0;
+    }
+
+    OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
+    if (accelMatch == nullptr) {
+        return 0;
+    }
+
+    OSIterator* iter = IOService::getMatchingServices(accelMatch);
+    accelMatch->release();
+    if (iter == nullptr) {
+        return 0;
+    }
+
+    UInt64 tunedAccelerators = 0;
+    IOService* service = nullptr;
+    while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+        UInt32 devId = 0;
+        UInt16 subVen = 0;
+        UInt16 subSys = 0;
+        IOPCIDevice* pci = findAmdRenoirParentPci(service, devId, subVen, subSys);
+        if (pci == nullptr) {
+            continue;
+        }
+        if (!passesBoardFilter(devId, subVen, subSys, false)) {
+            continue;
+        }
+
+        tunedAccelerators++;
+
+        OSString* asicStr = OSString::withCString(amdAsicNameForDevice(devId));
+        if (asicStr != nullptr) {
+            service->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+            asicStr->release();
+        }
+
+        // Smoothness and low-memory Metal/WindowServer hints for AMD GFX9 (512MB UMA)
+        service->setProperty("NRedOpt,GfxAccelTuned", kOSBooleanTrue);
+        service->setProperty("NRedOpt,IOAccelSmoothScheduling", kOSBooleanTrue);
+        service->setProperty("NRedOpt,QuartzExtremePreferred", kOSBooleanTrue);
+        service->setProperty("NRedOpt,MetalLowMemPacing", kOSBooleanTrue);
+        service->setProperty("NRedOpt,MetalCommandQueueDepth", 2ULL, 32);
+        service->setProperty("NRedOpt,ShaderCacheCoalesceHint", kOSBooleanTrue);
+        service->setProperty("NRedOpt,SurfacePurgeThresholdMB", 384ULL, 64);
+        service->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
+        service->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+        service->setProperty("NRedOpt,AmdMetalBatchGuard", optMetalSafe ? kOSBooleanTrue : kOSBooleanFalse);
+        service->setProperty("NRedOpt,VSyncFramePacing60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+
+        if (optVerboseLogs) {
+            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB metalSafe=%d smooth60=%d)",
+                   service->getName(), devId, apertureMB, optMetalSafe ? 1 : 0, optSmooth60Hz ? 1 : 0);
+        }
+    }
+
+    iter->release();
+    return tunedAccelerators;
+}
+
 static void syncServiceStatusNode() {
     refreshSysctlSnapshot();
     if (gService != nullptr) {
@@ -232,6 +342,7 @@ static void syncServiceStatusNode() {
             gMatchedSubSystem,
             gDetectedAperture,
             gConnCount,
+            gAccelNodeCount,
             gApplyCount,
             gWakeCount
         );
@@ -244,6 +355,10 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
     }
 
     if (optAppliedTuning && !forceReapply) {
+        UInt64 latestAccel = applyAmdAcceleratorHints(gDetectedAperture);
+        if (latestAccel > 0) {
+            gAccelNodeCount = latestAccel;
+        }
         syncServiceStatusNode();
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
@@ -281,47 +396,16 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
             continue;
         }
 
-        IORegistryEntry* entry = fb->getParentEntry(gIOServicePlane);
-        IOPCIDevice* matchedPci = nullptr;
-        UInt32 matchedDeviceId  = 0;
-        UInt16 subVendorId      = 0;
-        UInt16 subSystemId      = 0;
-
-        while (entry != nullptr) {
-            IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, entry);
-            if (pci != nullptr) {
-                UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
-                UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
-                if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
-                    matchedPci      = pci;
-                    matchedDeviceId = device;
-                    subVendorId     = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
-                    subSystemId     = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
-                    break;
-                }
-            }
-            entry = entry->getParentEntry(gIOServicePlane);
-        }
+        UInt32 matchedDeviceId = 0;
+        UInt16 subVendorId     = 0;
+        UInt16 subSystemId     = 0;
+        IOPCIDevice* matchedPci = findAmdRenoirParentPci(fb, matchedDeviceId, subVendorId, subSystemId);
 
         if (matchedPci == nullptr) {
             continue;
         }
 
-        if (optFilterSubVendor && subVendorId != optTargetSubVendor) {
-            gFilteredSkips++;
-            if (optVerboseLogs) {
-                DBGLOG("NRedOpt", "Skipping AMD iGPU 0x%04x: subvendor 0x%04x != target 0x%04x",
-                       matchedDeviceId, subVendorId, optTargetSubVendor);
-            }
-            continue;
-        }
-
-        if (optFilterSubSystem && subSystemId != optTargetSubSystem) {
-            gFilteredSkips++;
-            if (optVerboseLogs) {
-                DBGLOG("NRedOpt", "Skipping AMD iGPU 0x%04x: subsystem 0x%04x != target 0x%04x",
-                       matchedDeviceId, subSystemId, optTargetSubSystem);
-            }
+        if (!passesBoardFilter(matchedDeviceId, subVendorId, subSystemId, true)) {
             continue;
         }
 
@@ -344,6 +428,11 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
             matchedPci->setProperty("NRedOpt,AmdGFX9ClockCapHint", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,AmdCStateSafeHint", kOSBooleanTrue);
         }
+        if (!optNoGfxAccelHints) {
+            matchedPci->setProperty("NRedOpt,AmdGfxAccelEnabled", kOSBooleanTrue);
+            matchedPci->setProperty("NRedOpt,AmdSdmaQueueSmoothHint", kOSBooleanTrue);
+            matchedPci->setProperty("NRedOpt,AmdGttDynamicPoolHint", kOSBooleanTrue);
+        }
         matchedPci->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
         matchedPci->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
         matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
@@ -358,6 +447,8 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         fb->setProperty("NRedOpt,AmdVcnDecSafeHint", kOSBooleanTrue);
         fb->setProperty("NRedOpt,AmdMetalBatchGuard", optMetalSafe ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,AmdCursorOverlaySafe", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,AmdCompositorVSyncHint", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdDisplaySurfaceCacheHint", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
         fb->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
         fb->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
         fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
@@ -380,6 +471,11 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
                 }
             }
         }
+    }
+
+    UInt64 tunedAccelerators = applyAmdAcceleratorHints(gDetectedAperture);
+    if (tunedAccelerators > 0) {
+        gAccelNodeCount = tunedAccelerators;
     }
 
     if (matchedAnyIgpu) {
@@ -418,10 +514,11 @@ void NRedOptService::updateStatusNode(
     UInt16 subSystemId,
     UInt64 apertureMB,
     IOItemCount connections,
+    UInt64 accelNodes,
     UInt64 applyCount,
     UInt64 wakeCount
 ) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(19);
+    OSDictionary* statusDict = OSDictionary::withCapacity(21);
     if (statusDict == nullptr) {
         return;
     }
@@ -447,6 +544,7 @@ void NRedOptService::updateStatusNode(
     }
 
     statusDict->setObject("Active", igpuMatched ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("GfxAccelHintsEnabled", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
     statusDict->setObject("Smooth60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("MetalSafeGuard", optMetalSafe ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("SleepFixEnabled", optNoSleepFix ? kOSBooleanFalse : kOSBooleanTrue);
@@ -487,6 +585,12 @@ void NRedOptService::updateStatusNode(
     if (connNum != nullptr) {
         statusDict->setObject("ConnectionCount", connNum);
         connNum->release();
+    }
+
+    OSNumber* accelNum = OSNumber::withNumber(accelNodes, 64);
+    if (accelNum != nullptr) {
+        statusDict->setObject("TunedAcceleratorNodes", accelNum);
+        accelNum->release();
     }
 
     OSNumber* hookNum = OSNumber::withNumber(gKextHookHits, 64);
@@ -531,14 +635,15 @@ bool NRedOptService::init(OSDictionary* dictionary) {
     optNoSleepFix      = checkKernelArgument("-NRedOptNoSleepFix");
     optNoPowerHints    = checkKernelArgument("-NRedOptNoPowerHints");
     optMetalSafe       = checkKernelArgument("-NRedOptMetalSafe");
+    optNoGfxAccelHints = checkKernelArgument("-NRedOptNoGfxAccel");
     optFilterSubVendor = parseBootArgHex16("-NRedOptSubVendor", optTargetSubVendor);
     optFilterSubSystem = parseBootArgHex16("-NRedOptSubSystem", optTargetSubSystem);
 
     char filterStr[32];
     formatFilterSummary(filterStr, sizeof(filterStr));
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt for AMD Ryzen 7 7730U (smooth60Hz=%d, metalSafe=%d, subsysFilter=%s, verbose=%d, sleepFix=%d, powerHints=%d)",
-           optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1, optNoPowerHints ? 0 : 1);
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt for AMD Ryzen 7 7730U (gfxAccel=%d, smooth60Hz=%d, metalSafe=%d, subsysFilter=%s, verbose=%d, sleepFix=%d, powerHints=%d)",
+           optNoGfxAccelHints ? 0 : 1, optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1, optNoPowerHints ? 0 : 1);
     return true;
 }
 
@@ -579,6 +684,7 @@ bool NRedOptService::start(IOService* provider) {
         gMatchedSubSystem,
         gDetectedAperture,
         gConnCount,
+        gAccelNodeCount,
         gApplyCount,
         gWakeCount
     );
@@ -603,6 +709,20 @@ bool NRedOptService::start(IOService* provider) {
         fbMatch->release();
     }
 
+    OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
+    if (accelMatch != nullptr) {
+        IOService::addMatchingNotification(
+            gIOMatchedNotification,
+            accelMatch,
+            [](void*, void*, IOService*, IONotifier*) -> bool {
+                applyFramebufferAndIgpuHints(false);
+                return true;
+            },
+            nullptr
+        );
+        accelMatch->release();
+    }
+
     registerService();
     return true;
 }
@@ -617,7 +737,7 @@ IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOServic
             IORecursiveLockUnlock(gOptLock);
         }
         if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "System wake detected; re-verifying AMD iGPU and framebuffer properties");
+            DBGLOG("NRedOpt", "System wake detected; re-verifying AMD iGPU, IOAccelerator, and framebuffer properties");
         }
         applyFramebufferAndIgpuHints(true);
     }

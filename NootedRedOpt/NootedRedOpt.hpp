@@ -35,6 +35,7 @@ public:
         UInt16 subSystemId,
         UInt64 apertureMB,
         IOItemCount connections,
+        UInt64 accelNodes,
         UInt64 applyCount,
         UInt64 wakeCount
     );
