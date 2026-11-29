@@ -618,19 +618,20 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
 
     char clean[96];
     size_t len = 0;
-    for (size_t i = 0; rawInput[i] != '\0' && len + 1 < sizeof(clean); i++) {
+    for (size_t i = 0; rawInput[i] != ' ' && len + 1 < sizeof(clean); i++) {
         char c = rawInput[i];
-        if (c == '\r' || c == '\n') {
+        if (c == '' || c == '
+') {
             break;
         }
-        if (c == ' ' || c == '\t') {
+        if (c == ' ' || c == '	') {
             continue;
         }
         clean[len++] = c;
     }
-    clean[len] = '\0';
+    clean[len] = ' ';
 
-    if (clean[0] == '\0') {
+    if (clean[0] == ' ') {
         return;
     }
 
@@ -645,23 +646,15 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         if (removeMask != 0) {
             UInt32 nextMask = (gActiveFeatureMask & ~removeMask);
             syncFlagsFromMask(nextMask, nextMask == kFeatNone ? "disabled" : "live");
-            clearDisabledFeaturePropertiesLocked();
         }
-        if (gActiveFeatureMask != kFeatNone) {
-            applyFramebufferAndIgpuHints(true);
-        } else {
-            syncServiceStatusNode();
-        }
+        gApplyCount++;
+        syncServiceStatusNode();
         return;
     }
 
     applyTokenExpressionLocked(expr, additive);
-    clearDisabledFeaturePropertiesLocked();
-    if (gActiveFeatureMask != kFeatNone) {
-        applyFramebufferAndIgpuHints(true);
-    } else {
-        syncServiceStatusNode();
-    }
+    gApplyCount++;
+    syncServiceStatusNode();
 }
 
 static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
@@ -1226,23 +1219,6 @@ static KernelPatcher::KextInfo kTargetKexts[] = {
     { "org.ChefKiss.NootedRed", nullptr, 0, {}, {}, KernelPatcher::KextInfo::Unloaded }
 };
 
-static void nredOptPluginStart() {
-    resolveDynamicBootArgs();
-    if (checkKernelArgument("-NRedOptOff")) {
-        return;
-    }
-    if (!checkKernelArgument("-NRedOptSkipKextHook")) {
-        lilu.onKextLoadForce(
-            kTargetKexts,
-            arrsize(kTargetKexts),
-            [](void* user, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
-                nredOptProcessKext(user, patcher, id, slide, size);
-            },
-            nullptr
-        );
-    }
-}
-
 PluginConfiguration ADDPR(config) {
     xStringify(PRODUCT_NAME),
     parseModuleVersion(xStringify(MODULE_VERSION)),
@@ -1255,7 +1231,23 @@ PluginConfiguration ADDPR(config) {
     arrsize(kBootargBeta),
     KernelVersion::Catalina,
     KernelVersion::Tahoe,
-    nredOptPluginStart
+    []() {
+        resolveDynamicBootArgs();
+        if (checkKernelArgument("-NRedOptOff")) {
+            return;
+        }
+        if (checkKernelArgument("-NRedOptEnableKextHook") && !checkKernelArgument("-NRedOptSkipKextHook")) {
+            lilu.onKextLoadForce(
+                kTargetKexts,
+                arrsize(kTargetKexts),
+                [](void* user, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
+                    nredOptProcessKext(user, patcher, id, slide, size);
+                },
+                nullptr
+            );
+        }
+    }
+    }
 };
 
 void NRedOptService::updateStatusNode(
@@ -1498,9 +1490,7 @@ bool NRedOptService::start(IOService* provider) {
     provider->joinPMtree(this);
     registerPowerDriver(this, kPowerStates, kNRedOptPowerStates);
 
-    if (gActiveFeatureMask != kFeatNone) {
-        applyFramebufferAndIgpuHints(false);
-    }
+    applyFramebufferAndIgpuHints(false);
 
     OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
     if (fbMatch != nullptr) {
@@ -1508,7 +1498,7 @@ bool NRedOptService::start(IOService* provider) {
             gIOMatchedNotification,
             fbMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
-                if (gActiveFeatureMask == kFeatNone || (optAppliedTuning && optAppliedAccel)) {
+                if (optAppliedTuning && optAppliedAccel) {
                     return true;
                 }
                 applyFramebufferAndIgpuHints(false);
@@ -1525,7 +1515,7 @@ bool NRedOptService::start(IOService* provider) {
             gIOMatchedNotification,
             accelMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
-                if (gActiveFeatureMask == kFeatNone || optAppliedAccel) {
+                if (optAppliedAccel) {
                     return true;
                 }
                 applyFramebufferAndIgpuHints(false);
