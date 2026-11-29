@@ -618,20 +618,19 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
 
     char clean[96];
     size_t len = 0;
-    for (size_t i = 0; rawInput[i] != ' ' && len + 1 < sizeof(clean); i++) {
+    for (size_t i = 0; rawInput[i] != '\0' && len + 1 < sizeof(clean); i++) {
         char c = rawInput[i];
-        if (c == '' || c == '
-') {
+        if (c == '\r' || c == '\n') {
             break;
         }
-        if (c == ' ' || c == '	') {
+        if (c == ' ' || c == '\t') {
             continue;
         }
         clean[len++] = c;
     }
-    clean[len] = ' ';
+    clean[len] = '\0';
 
-    if (clean[0] == ' ') {
+    if (clean[0] == '\0') {
         return;
     }
 
@@ -656,7 +655,6 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
     gApplyCount++;
     syncServiceStatusNode();
 }
-
 static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
     char snapshot[sizeof(gSysctlStatusBuf)];
 
