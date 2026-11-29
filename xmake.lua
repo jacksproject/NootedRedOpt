@@ -101,12 +101,15 @@ target("NootedRedOpt")
             "-undefined", "dynamic_lookup",
             "-lkmod",
             "-lkmodc++",
-            "-lcc_kext",
             "-macos_version_min", "15.0"
         }
         if sysroot and sysroot ~= "" then
             table.insert(args, "-syslibroot")
             table.insert(args, sysroot)
+            local kext_lib_dir = path.join(sysroot, "System", "Library", "Extensions", "System.kext", "PlugIns")
+            if os.isdir(kext_lib_dir) then
+                table.insert(args, "-L" .. kext_lib_dir)
+            end
         end
         for _, obj in ipairs(target:objectfiles()) do
             table.insert(args, obj)
