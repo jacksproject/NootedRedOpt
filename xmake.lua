@@ -34,7 +34,6 @@ if not os.isfile(lilu_start_src) then
 end
 
 -- Resolve SDK path directly from SDKROOT or standard Xcode/CommandLineTools SDK paths
--- without calling Lua globals/functions blocked in xmake's restricted main-chunk sandbox
 local sysroot = os.getenv("SDKROOT")
 if not sysroot or sysroot == "" then
     local sdk_paths = {
@@ -96,10 +95,11 @@ target("NootedRedOpt")
     end
     add_cxflags(table.unpack(cx_flags), {force = true})
 
+    -- Pass linker flags with -Wl, so xmake never drops or splits -Xlinker arguments
     local ld_flags = {
-        "-Xlinker", "-kext",
+        "-Wl,-kext",
+        "-Wl,-undefined,dynamic_lookup",
         "-nostdlib",
-        "-undefined", "dynamic_lookup",
         "-lkmod",
         "-lkmodc++",
         "-lcc_kext",
