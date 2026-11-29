@@ -15,8 +15,16 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
+    -- Put MacKernelSDK Kernel/IOKit headers FIRST (-I) so they take priority over Apple SDK
+    -- Kernel.framework headers, while excluding PCIDriverKit/IOPCIDevice.h.
     add_includedirs(
         "NootedRedOpt",
+        "MacKernelSDK/Headers/Kernel",
+        "MacKernelSDK/Headers/IOKit",
+        "MacKernelSDK/MacKernelSDK/Headers/Kernel",
+        "MacKernelSDK/MacKernelSDK/Headers/IOKit",
+        "Lilu/MacKernelSDK/Headers/Kernel",
+        "Lilu/MacKernelSDK/Headers/IOKit",
         "Lilu/Lilu/Headers",
         "Lilu/Headers",
         "Lilu",
@@ -32,27 +40,6 @@ target("NootedRedOpt")
         }) do
             if os.isfile(p) then
                 target:add("includedirs", path.directory(path.directory(p)))
-            end
-        end
-
-        local mksdk_candidates = {
-            "MacKernelSDK/Headers",
-            "MacKernelSDK/MacKernelSDK/Headers",
-            "Lilu/MacKernelSDK/Headers",
-            "Lilu/Lilu/MacKernelSDK/Headers",
-            "Vendor/MacKernelSDK/Headers",
-            "../MacKernelSDK/Headers"
-        }
-        for _, base in ipairs(mksdk_candidates) do
-            if os.isdir(base) then
-                local kdir = path.join(base, "Kernel")
-                local idir = path.join(base, "IOKit")
-                if os.isdir(kdir) then
-                    target:add("sysincludedirs", kdir)
-                end
-                if os.isdir(idir) then
-                    target:add("sysincludedirs", idir)
-                end
             end
         end
 
@@ -73,13 +60,9 @@ target("NootedRedOpt")
         for _, sdkroot in ipairs(sdk_candidates) do
             if os.isdir(sdkroot) then
                 local kfw = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/Headers")
-                local kfw_priv = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/PrivateHeaders")
                 local iofw = path.join(sdkroot, "System/Library/Frameworks/IOKit.framework/Headers")
                 if os.isdir(kfw) then
                     target:add("sysincludedirs", kfw)
-                end
-                if os.isdir(kfw_priv) then
-                    target:add("sysincludedirs", kfw_priv)
                 end
                 if os.isdir(iofw) then
                     target:add("sysincludedirs", iofw)
@@ -113,7 +96,7 @@ target("NootedRedOpt")
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-D__PCIDRIVERKIT_IOPCIDEVICE_H__",
-        "-D__MACKERNELSDK__",
+        "-D__MACKERNELSDK__=1",
         "-DMACKERNELSDK_VERSION=1",
         "-DKERNEL",
         "-DKERNEL_PRIVATE",
@@ -136,7 +119,7 @@ target("NootedRedOpt")
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-D__PCIDRIVERKIT_IOPCIDEVICE_H__",
-        "-D__MACKERNELSDK__",
+        "-D__MACKERNELSDK__=1",
         "-DMACKERNELSDK_VERSION=1",
         "-DKERNEL",
         "-DKERNEL_PRIVATE",
