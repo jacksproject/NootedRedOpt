@@ -1,6 +1,7 @@
 // NootedRedOpt.cpp
 // Standalone companion kext that applies 60Hz, 512MB UMA, display connection, and wake-state hints
-// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe, with an IORegistry status node.
+// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe, exposing both an IORegistry
+// status node (NRedOptStatus) and a read-only sysctl node (debug.nredopt).
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -38,6 +39,67 @@ static UInt64 gWakeCount         = 0;
 static IORecursiveLock* gOptLock = nullptr;
 static NRedOptService* gService  = nullptr;
 
+static char gSysctlStatusBuf[320] = "version=1.0.0 active=0 device=0x0000 vram_mb=512 aperture_mb=0 conns=0 smooth60=0 sleepfix=1 powerhints=1 applies=0 wakes=0";
+static bool gSysctlRegistered     = false;
+
+static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
+    char snapshot[sizeof(gSysctlStatusBuf)];
+
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+    strlcpy(snapshot, gSysctlStatusBuf, sizeof(snapshot));
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+
+    return sysctl_handle_string(oidp, snapshot, sizeof(snapshot), req);
+}
+
+SYSCTL_PROC(
+    _debug,
+    OID_AUTO,
+    nredopt,
+    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED,
+    nullptr,
+    0,
+    nredOptSysctlHandler,
+    "A",
+    "NootedRedOpt runtime status and telemetry"
+);
+
+static void registerNredOptSysctl() {
+    if (!gSysctlRegistered) {
+        sysctl_register_oid(&sysctl__debug_nredopt);
+        gSysctlRegistered = true;
+    }
+}
+
+static void unregisterNredOptSysctl() {
+    if (gSysctlRegistered) {
+        sysctl_unregister_oid(&sysctl__debug_nredopt);
+        gSysctlRegistered = false;
+    }
+}
+
+static void refreshSysctlSnapshot() {
+    snprintf(
+        gSysctlStatusBuf,
+        sizeof(gSysctlStatusBuf),
+        "version=%s active=%d device=0x%04x vram_mb=512 aperture_mb=%llu conns=%u smooth60=%d sleepfix=%d powerhints=%d applies=%llu wakes=%llu",
+        xStringify(MODULE_VERSION),
+        optAppliedTuning ? 1 : 0,
+        static_cast<unsigned int>(gMatchedDeviceId),
+        gDetectedAperture,
+        static_cast<unsigned int>(gConnCount),
+        optSmooth60Hz ? 1 : 0,
+        optNoSleepFix ? 0 : 1,
+        optNoPowerHints ? 0 : 1,
+        gApplyCount,
+        gWakeCount
+    );
+}
+
 static UInt64 detectIgpuApertureMB(IOPCIDevice* pci) {
     if (pci == nullptr) {
         return 0;
@@ -70,6 +132,7 @@ static IOItemCount countActiveFramebufferConnections(IOFramebuffer* fb) {
 }
 
 static void syncServiceStatusNode() {
+    refreshSysctlSnapshot();
     if (gService != nullptr) {
         gService->updateStatusNode(
             optAppliedTuning,
@@ -200,7 +263,7 @@ void nredOptProcessKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t
 }
 
 void NRedOptService::updateStatusNode(bool igpuMatched, UInt32 deviceId, UInt64 apertureMB, IOItemCount connections, UInt64 applyCount, UInt64 wakeCount) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(10);
+    OSDictionary* statusDict = OSDictionary::withCapacity(12);
     if (statusDict == nullptr) {
         return;
     }
@@ -300,6 +363,8 @@ bool NRedOptService::start(IOService* provider) {
         IORecursiveLockLock(gOptLock);
     }
     gService = this;
+    registerNredOptSysctl();
+    refreshSysctlSnapshot();
     if (gOptLock != nullptr) {
         IORecursiveLockUnlock(gOptLock);
     }
@@ -351,6 +416,7 @@ void NRedOptService::stop(IOService* provider) {
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
+    unregisterNredOptSysctl();
     if (gService == this) {
         gService = nullptr;
     }

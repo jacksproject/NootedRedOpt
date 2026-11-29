@@ -23,9 +23,24 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 2. Add `NootedRedOpt.kext` to `config.plist` under `Kernel -> Add` **after** `Lilu.kext` and `NootedRed.kext`.
 3. Set `MinKernel` to `25.0.0` (macOS Tahoe) if scoping to Darwin 25.
 
-## Inspecting Status in IORegistry
+## Inspecting Status (`sysctl` & IORegistry)
 
-`NRedOptService` publishes a structured `NRedOptStatus` dictionary directly on its IORegistry service node:
+### Read-Only `sysctl` Node (`debug.nredopt`)
+
+Query the live single-line status string directly in Terminal:
+
+```bash
+sysctl debug.nredopt
+```
+
+Example output:
+```text
+debug.nredopt: version=1.0.0 active=1 device=0x1638 vram_mb=512 aperture_mb=512 conns=1 smooth60=1 sleepfix=1 powerhints=1 applies=1 wakes=0
+```
+
+### IORegistry Service Node (`NRedOptStatus`)
+
+Inspect the structured `NRedOptStatus` dictionary on `NRedOptService`:
 
 ```bash
 ioreg -r -c NRedOptService -l

@@ -16,6 +16,7 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/clock.h>
+#include <sys/sysctl.h>
 
 class NRedOptService final : public IOService {
     OSDeclareDefaultStructors(NRedOptService)
