@@ -98,12 +98,11 @@ target("NootedRedOpt")
         local args = {
             "-arch", "x86_64",
             "-kext",
-            "-nostdlib",
             "-undefined", "dynamic_lookup",
             "-lkmod",
             "-lkmodc++",
             "-lcc_kext",
-            "-macosx_version_min", "15.0"
+            "-macos_version_min", "15.0"
         }
         if sysroot and sysroot ~= "" then
             table.insert(args, "-syslibroot")
