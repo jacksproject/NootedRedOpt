@@ -33,11 +33,20 @@ if not os.isfile(lilu_start_src) then
     raise("Found Headers/kern_api.hpp at " .. lilu_inc_root .. ", but missing " .. lilu_start_src)
 end
 
+-- Resolve SDK path for x86_64 kernel/IOKit headers
+local sysroot = os.getenv("SDKROOT")
+if not sysroot or sysroot == "" then
+    local sdk_out = try { function() return os.iorun("xcrun --sdk macosx --show-sdk-path") end }
+    if sdk_out then
+        sysroot = sdk_out:trim()
+    end
+end
+
 target("NootedRedOpt")
-    set_kind("shared")
+    set_kind("binary")
     set_arch("x86_64")
     set_plat("macosx")
-    set_extension(".kext")
+    set_extension("")
     set_filename("NootedRedOpt")
 
     add_includedirs(
@@ -64,7 +73,7 @@ target("NootedRedOpt")
         "__MACOS_X__"
     )
 
-    add_cxflags(
+    local cx_flags = {
         "-mkernel",
         "-fno-builtin",
         "-fno-exceptions",
@@ -73,25 +82,35 @@ target("NootedRedOpt")
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-mmacosx-version-min=15.0"
-    )
+    }
+    if sysroot and sysroot ~= "" then
+        table.insert(cx_flags, "-isysroot")
+        table.insert(cx_flags, sysroot)
+    end
+    add_cxflags(table.unpack(cx_flags), {force = true})
 
-    add_ldflags(
+    local ld_flags = {
         "-Xlinker", "-kext",
         "-nostdlib",
         "-undefined", "dynamic_lookup",
         "-lkmod",
         "-lkmodc++",
         "-lcc_kext",
-        "-mmacosx-version-min=15.0",
-        {force = true}
-    )
+        "-mmacosx-version-min=15.0"
+    }
+    if sysroot and sysroot ~= "" then
+        table.insert(ld_flags, "-Wl,-syslibroot," .. sysroot)
+    end
+    add_ldflags(table.unpack(ld_flags), {force = true})
 
     after_build(function (target)
         local targetfile = target:targetfile()
-        local kext_root = path.join(path.directory(targetfile), "NootedRedOpt.kext")
+        local out_dir_path = path.directory(targetfile)
+        local kext_root = path.join(out_dir_path, "NootedRedOpt.kext")
         local contents_dir = path.join(kext_root, "Contents")
         local macos_dir = path.join(contents_dir, "MacOS")
 
+        os.rm(kext_root)
         os.mkdir(macos_dir)
         os.cp(targetfile, path.join(macos_dir, "NootedRedOpt"))
         os.cp("NootedRedOpt/Info.plist", path.join(contents_dir, "Info.plist"))
