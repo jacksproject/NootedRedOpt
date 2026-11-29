@@ -23,6 +23,8 @@ target("NootedRedOpt")
         "Lilu/Lilu"
     )
 
+    -- Acidanthera's MacKernelSDK identifies itself via __MACKERNELSDK__ / MACKERNELSDK_VERSION
+    -- and provides kernel/IOKit headers without PCIDriverKit/IOPCIDevice.h.
     add_defines(
         "__PCIDRIVERKIT_IOPCIDEVICE_H__",
         "__MACKERNELSDK__",
@@ -72,7 +74,7 @@ target("NootedRedOpt")
             end
         end
 
-        -- 3. Add Kernel.framework and IOKit.framework headers from the active Xcode macOS SDK
+        -- 3. Add Kernel.framework and IOKit.framework headers from the Xcode macOS SDK
         local sdk_candidates = {
             "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
