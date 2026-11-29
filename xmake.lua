@@ -15,8 +15,6 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
-    -- Put MacKernelSDK Kernel/IOKit headers FIRST (-I) so they take priority over Apple SDK
-    -- Kernel.framework headers, while excluding PCIDriverKit/IOPCIDevice.h.
     add_includedirs(
         "NootedRedOpt",
         "MacKernelSDK/Headers/Kernel",
@@ -84,6 +82,12 @@ target("NootedRedOpt")
             if os.isdir(kdk_iofw) then
                 target:add("sysincludedirs", kdk_iofw)
             end
+        end
+
+        if os.isfile("NootedRedOpt/NootedRedOpt_KernelCompat.h") then
+            target:add("cxflags", "-include", "NootedRedOpt/NootedRedOpt_KernelCompat.h", { force = true })
+        elseif os.isfile("NootedRedOpt_Fixed/NootedRedOpt_KernelCompat.h") then
+            target:add("cxflags", "-include", "NootedRedOpt_Fixed/NootedRedOpt_KernelCompat.h", { force = true })
         end
     end)
 
