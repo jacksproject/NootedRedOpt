@@ -38,6 +38,8 @@ extern "C" {
 }
 
 kern_return_t NootedRedOpt_start(kmod_info_t* ki, void* d) {
+    (void)ki;
+    (void)d;
     if (ADDPR(config).pluginStart != nullptr) {
         ADDPR(config).pluginStart();
     }
@@ -45,5 +47,7 @@ kern_return_t NootedRedOpt_start(kmod_info_t* ki, void* d) {
 }
 
 kern_return_t NootedRedOpt_stop(kmod_info_t* ki, void* d) {
+    (void)ki;
+    (void)d;
     return KERN_SUCCESS;
 }
