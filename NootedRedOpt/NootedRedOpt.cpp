@@ -25,6 +25,10 @@ static constexpr UInt64 kAmoledGammaTenths     = 23ULL;
 static constexpr UInt64 kBatteryIdlePowerMW    = 1800ULL;
 static constexpr UInt64 kBatteryTargetTempC    = 68ULL;
 static constexpr UInt64 kBatteryMaxFreqCapPct  = 75ULL;
+static constexpr UInt64 kGfxShaderQueueDepth   = 4ULL;
+static constexpr UInt64 kGfxTileCacheMB        = 256ULL;
+static constexpr UInt64 kGfxSdmaBurstKB        = 4096ULL;
+static constexpr UInt64 kGfxVcnSliceCount      = 2ULL;
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
 enum NRedOptFeatureMask : UInt32 {
@@ -39,7 +43,8 @@ enum NRedOptFeatureMask : UInt32 {
     kFeatFastBoot      = (1U << 7),
     kFeatAmoledColor   = (1U << 8),
     kFeatBatterySave   = (1U << 9),
-    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatAmoledColor | kFeatBatterySave
+    kFeatGfxHacks      = (1U << 10),
+    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatAmoledColor | kFeatBatterySave | kFeatGfxHacks
 };
 
 enum {
@@ -66,6 +71,7 @@ static bool optThermalMgmt       = false;
 static bool optFastBoot          = false;
 static bool optAmoledColor       = false;
 static bool optBatterySave       = false;
+static bool optGfxHacks          = false;
 static bool optAppliedTuning     = false;
 static bool optAppliedAccel      = false;
 
@@ -87,6 +93,7 @@ static UInt64 gFilteredSkips     = 0;
 static UInt64 gBootApplyUs       = 0;
 static UInt64 gBatterySaveHits   = 0;
 static UInt64 gPowerStateChanges = 0;
+static UInt64 gGfxHackProfileHits = 0;
 
 static IOPCIDevice* gCachedPci        = nullptr;
 static IOFramebuffer* gCachedFb       = nullptr;
@@ -206,6 +213,7 @@ static void syncFlagsFromMask(UInt32 mask, const char* label) {
     optFastBoot      = (mask & kFeatFastBoot) != 0;
     optAmoledColor   = (mask & kFeatAmoledColor) != 0;
     optBatterySave   = (mask & kFeatBatterySave) != 0;
+    optGfxHacks      = (mask & kFeatGfxHacks) != 0;
 }
 
 static void applySingleToken(const char* token, UInt32& mask) {
@@ -235,6 +243,8 @@ static void applySingleToken(const char* token, UInt32& mask) {
         mask |= kFeatAmoledColor;
     } else if (asciiEqualCaseInsensitive(token, "battery") || asciiEqualCaseInsensitive(token, "eco") || asciiEqualCaseInsensitive(token, "powersave") || asciiEqualCaseInsensitive(token, "batt")) {
         mask |= kFeatBatterySave;
+    } else if (asciiEqualCaseInsensitive(token, "gfxhacks") || asciiEqualCaseInsensitive(token, "hacks") || asciiEqualCaseInsensitive(token, "compositor") || asciiEqualCaseInsensitive(token, "metalopt")) {
+        mask |= kFeatGfxHacks;
     } else if (asciiEqualCaseInsensitive(token, "balanced")) {
         mask |= (kFeatSmooth60Hz | kFeatGfxAccelHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatBatterySave);
     } else if (asciiEqualCaseInsensitive(token, "max") || asciiEqualCaseInsensitive(token, "all")) {
@@ -609,6 +619,9 @@ static void resolveDynamicBootArgs() {
     if (checkKernelArgument("-NRedOptBattery") || checkKernelArgument("-NRedOptEco")) {
         extraMask |= kFeatBatterySave;
     }
+    if (checkKernelArgument("-NRedOptGfxHacks") || checkKernelArgument("-NRedOptCompositor")) {
+        extraMask |= kFeatGfxHacks;
+    }
     if (checkKernelArgument("-NRedOptVerbose") || checkKernelArgument("nredopt_verbose=1")) {
         extraMask |= kFeatVerboseLogs;
     }
@@ -670,6 +683,9 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
 
     applyTokenExpressionLocked(expr, additive);
     gApplyCount++;
+    if (optGfxHacks) {
+        gGfxHackProfileHits++;
+    }
     syncServiceStatusNode();
     if (gActiveFeatureMask != kFeatNone) {
         scheduleAsyncRegistrySync(true);
@@ -758,7 +774,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%llu accel_nodes=%llu thermal=%d fastboot=%d amoled=%d battery=%d batt_mw=%llu apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu pwr_events=%llu",
+        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%llu accel_nodes=%llu thermal=%d fastboot=%d amoled=%d battery=%d batt_mw=%llu gfx_hacks=%d tile_mb=%llu sdma_kb=%llu apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu pwr_events=%llu hack_hits=%llu",
         xStringify(MODULE_VERSION),
         gActiveProfileName,
         static_cast<unsigned int>(gActiveFeatureMask),
@@ -778,12 +794,16 @@ static void refreshSysctlSnapshot() {
         optAmoledColor ? 1 : 0,
         optBatterySave ? 1 : 0,
         optBatterySave ? kBatteryIdlePowerMW : 0ULL,
+        optGfxHacks ? 1 : 0,
+        optGfxHacks ? kGfxTileCacheMB : 0ULL,
+        optGfxHacks ? kGfxSdmaBurstKB : 0ULL,
         gBootApplyUs,
         gKextHookHits,
         gFilteredSkips,
         gApplyCount,
         gWakeCount,
-        gPowerStateChanges
+        gPowerStateChanges,
+        gGfxHackProfileHits
     );
 }
 
@@ -1293,6 +1313,7 @@ void NRedOptService::updateStatusNode(
     statusDict->setObject("FastBootEnabled", optFastBoot ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("AmoledToneEnabled", optAmoledColor ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("BatterySaveEnabled", optBatterySave ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("GfxHacksEnabled", optGfxHacks ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("VerboseLogging", optVerboseLogs ? kOSBooleanTrue : kOSBooleanFalse);
 
     OSNumber* satNum = OSNumber::withNumber(optAmoledColor ? kAmoledSaturationPct : 100ULL, 32);
@@ -1329,6 +1350,30 @@ void NRedOptService::updateStatusNode(
     if (battCapNum != nullptr) {
         statusDict->setObject("BatteryMaxFreqCapPct", battCapNum);
         battCapNum->release();
+    }
+
+    OSNumber* gfxQueueNum = OSNumber::withNumber(optGfxHacks ? kGfxShaderQueueDepth : 2ULL, 32);
+    if (gfxQueueNum != nullptr) {
+        statusDict->setObject("GfxShaderQueueDepth", gfxQueueNum);
+        gfxQueueNum->release();
+    }
+
+    OSNumber* gfxTileNum = OSNumber::withNumber(optGfxHacks ? kGfxTileCacheMB : 0ULL, 32);
+    if (gfxTileNum != nullptr) {
+        statusDict->setObject("GfxTileCacheMB", gfxTileNum);
+        gfxTileNum->release();
+    }
+
+    OSNumber* gfxSdmaNum = OSNumber::withNumber(optGfxHacks ? kGfxSdmaBurstKB : 0ULL, 32);
+    if (gfxSdmaNum != nullptr) {
+        statusDict->setObject("GfxSdmaBurstKB", gfxSdmaNum);
+        gfxSdmaNum->release();
+    }
+
+    OSNumber* gfxVcnNum = OSNumber::withNumber(optGfxHacks ? kGfxVcnSliceCount : 1ULL, 32);
+    if (gfxVcnNum != nullptr) {
+        statusDict->setObject("GfxVcnSliceCount", gfxVcnNum);
+        gfxVcnNum->release();
     }
 
     OSNumber* applyUsNum = OSNumber::withNumber(gBootApplyUs, 64);
