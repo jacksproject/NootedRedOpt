@@ -6,6 +6,33 @@ add_rules("mode.debug", "mode.release")
 local sdk_dir = os.getenv("MACKERNELSDK_DIR") or path.join(os.scriptdir(), "MacKernelSDK")
 local lilu_dir = os.getenv("LILU_DIR") or path.join(os.scriptdir(), "Lilu")
 
+-- Search standard and nested Lilu layouts for Headers/kern_api.hpp
+local lilu_inc_root = nil
+local candidates = {
+    lilu_dir,
+    path.join(lilu_dir, "Lilu"),
+    path.join(os.scriptdir(), "..", "Lilu"),
+    path.join(os.scriptdir(), "..", "Lilu", "Lilu"),
+    path.join(os.scriptdir(), "build", "Lilu"),
+    path.join(os.scriptdir(), "build", "Lilu", "Lilu")
+}
+
+for _, cand in ipairs(candidates) do
+    if os.isfile(path.join(cand, "Headers", "kern_api.hpp")) then
+        lilu_inc_root = cand
+        break
+    end
+end
+
+if not lilu_inc_root then
+    raise("Could not locate Lilu's Headers/kern_api.hpp. Clone https://github.com/acidanthera/Lilu.git into " .. lilu_dir .. " or set LILU_DIR=/path/to/Lilu before running xmake.")
+end
+
+local lilu_start_src = path.join(lilu_inc_root, "Sources", "kern_start.cpp")
+if not os.isfile(lilu_start_src) then
+    raise("Found Headers/kern_api.hpp at " .. lilu_inc_root .. ", but missing " .. lilu_start_src)
+end
+
 target("NootedRedOpt")
     set_kind("shared")
     set_arch("x86_64")
@@ -15,18 +42,20 @@ target("NootedRedOpt")
 
     add_includedirs(
         path.join(os.scriptdir(), "NootedRedOpt"),
-        lilu_dir,
-        path.join(lilu_dir, "Lilu", "Headers"),
+        lilu_inc_root,
+        path.join(lilu_inc_root, "Headers"),
         sdk_dir,
-        path.join(sdk_dir, "Headers")
+        path.join(sdk_dir, "Headers"),
+        {public = true}
     )
 
     add_files(
         "NootedRedOpt/NootedRedOpt.cpp",
-        path.join(lilu_dir, "Lilu", "Sources", "kern_start.cpp")
+        lilu_start_src
     )
 
     add_defines(
+        "PRODUCT_NAME=NootedRedOpt",
         "MODULE_VERSION=1.0.0",
         "DEBUG_SYSLOG=1",
         "KERNEL",
