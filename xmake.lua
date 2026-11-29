@@ -76,12 +76,14 @@ target("NootedRedOpt")
     )
 
     add_ldflags(
-        "-kext",
+        "-Xlinker", "-kext",
         "-nostdlib",
+        "-undefined", "dynamic_lookup",
         "-lkmod",
         "-lkmodc++",
         "-lcc_kext",
-        "-mmacosx-version-min=15.0"
+        "-mmacosx-version-min=15.0",
+        {force = true}
     )
 
     after_build(function (target)
