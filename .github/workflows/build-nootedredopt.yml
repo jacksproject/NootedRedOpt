@@ -1,100 +1,47 @@
-name: Build NootedRedOpt
+name: Build NootedRedOpt.kext
 
 on:
   push:
-    branches:
-      - "*"
-    tags:
-      - "v*"
+    branches: [ "**" ]
   pull_request:
+    branches: [ "**" ]
   workflow_dispatch:
 
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
-
 jobs:
-  build:
-    name: Build NootedRedOpt.kext
+  build-kext:
     runs-on: macos-latest
-    permissions:
-      contents: write
     steps:
-      - name: Checkout repository
+      - name: Checkout NootedRedOpt
         uses: actions/checkout@v4
 
+      - name: Clone Lilu and MacKernelSDK
+        run: |
+          git clone --depth=1 https://github.com/acidanthera/Lilu.git Lilu
+          git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+
       - name: Install xmake
-        run: brew install xmake
-
-      - name: Fetch Lilu and MacKernelSDK
         run: |
-          set -euo pipefail
-          if [ ! -f "Lilu/Headers/kern_api.hpp" ] && [ ! -f "Lilu/Lilu/Headers/kern_api.hpp" ]; then
-            rm -rf Lilu
-            git clone --depth=1 https://github.com/acidanthera/Lilu.git
+          if ! command -v xmake >/dev/null 2>&1; then
+            brew install xmake
           fi
-          if [ ! -d "MacKernelSDK/Headers" ] && [ ! -f "MacKernelSDK/kern/assert.h" ]; then
-            rm -rf MacKernelSDK
-            git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
-          fi
-          ls -la Lilu MacKernelSDK
+          xmake --version
 
-      - name: Build Debug
-        run: |
-          rm -rf build .xmake
-          xmake f -p macosx -a x86_64 -m debug -y -c
-          xmake -y
-
-      - name: Build Release
+      - name: Configure and build NootedRedOpt.kext (release)
         run: |
           rm -rf build .xmake
           xmake f -p macosx -a x86_64 -m release -y -c
           xmake -y
 
-      - name: Package Kext Archives
+      - name: Package NootedRedOpt.kext artifact
         run: |
-          set -euo pipefail
+          KEXT_PATH="build/macosx/x86_64/release/NootedRedOpt.kext"
+          test -d "$KEXT_PATH"
           mkdir -p dist
-          for mode in debug release; do
-            kext_path=$(find build -path "*${mode}*" -name "NootedRedOpt.kext" -type d | head -n 1)
-            if [ -n "$kext_path" ]; then
-              (cd "$(dirname "$kext_path")" && zip -r "${GITHUB_WORKSPACE}/dist/NootedRedOpt-${mode}.zip" "$(basename "$kext_path")")
-            fi
-          done
-          ls -la dist
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT_PATH" "dist/NootedRedOpt-release.zip"
 
-      - name: Upload Build Artifacts
+      - name: Upload NootedRedOpt.kext artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NootedRedOpt-Artifacts
-          path: dist/*.zip
-
-      - name: Publish Nightly Release
-        if: github.event_name == 'push' && (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=(dist/*.zip)
-          [ ${#files[@]} -gt 0 ] || { echo "No zip files found"; exit 1; }
-          gh release delete nightly --cleanup-tag --yes 2>/dev/null || true
-          gh release create nightly "${files[@]}" \
-            --title "Nightly Build (${GITHUB_SHA::7})" \
-            --notes "Automated NootedRedOpt build for commit ${GITHUB_SHA}." \
-            --prerelease
-
-      - name: Publish Tag Release
-        if: startsWith(github.ref, 'refs/tags/')
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          shopt -s nullglob
-          files=(dist/*.zip)
-          [ ${#files[@]} -gt 0 ] || { echo "No zip files found"; exit 1; }
-          gh release create "$TAG" "${files[@]}" \
-            --title "NootedRedOpt $TAG" \
-            --notes "Release $TAG of NootedRedOpt." \
-            --verify-tag
+          name: NootedRedOpt-kext-release
+          path: dist/NootedRedOpt-release.zip
+          if-no-files-found: error
