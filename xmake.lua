@@ -20,47 +20,85 @@ target("NootedRedOpt")
         "Lilu/Lilu/Headers",
         "Lilu/Headers",
         "Lilu",
-        "Lilu/Lilu",
-        "MacKernelSDK/Headers/Kernel",
-        "MacKernelSDK/Headers/IOKit"
+        "Lilu/Lilu"
     )
 
     add_defines(
         "__PCIDRIVERKIT_IOPCIDEVICE_H__",
+        "KERNEL",
+        "KERNEL_PRIVATE",
+        "DRIVER_PRIVATE",
+        "APPLE",
+        "NeXT",
         "PRODUCT_NAME=NootedRedOpt",
         "MODULE_VERSION=1.0.0",
         "LILU_KEXT_VERSION=1.7.3"
     )
 
     on_config(function (target)
-        local candidates = {
+        -- 1. Locate Lilu headers dynamically
+        for _, p in ipairs({
             "Lilu/Headers/kern_api.hpp",
             "Lilu/Lilu/Headers/kern_api.hpp",
-            "../Lilu/Headers/kern_api.hpp"
-        }
-        for _, p in ipairs(candidates) do
+            "../Lilu/Headers/kern_api.hpp",
+            "../Lilu/Lilu/Headers/kern_api.hpp"
+        }) do
             if os.isfile(p) then
                 target:add("includedirs", path.directory(path.directory(p)))
             end
         end
 
-        -- Add Kernel.framework headers from the active macOS SDK and any installed KDK
-        local sdkdir = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk"
-        if os.isdir(sdkdir) then
-            local kfw = path.join(sdkdir, "System/Library/Frameworks/Kernel.framework/Headers")
-            if os.isdir(kfw) then
-                target:add("cxflags", "-isystem", kfw, { force = true })
+        -- 2. Locate MacKernelSDK Kernel and IOKit headers dynamically (excluding PCIDriverKit)
+        local mksdk_candidates = {
+            "MacKernelSDK/Headers",
+            "MacKernelSDK/MacKernelSDK/Headers",
+            "Lilu/MacKernelSDK/Headers",
+            "../MacKernelSDK/Headers"
+        }
+        for _, base in ipairs(mksdk_candidates) do
+            if os.isdir(base) then
+                local kdir = path.join(base, "Kernel")
+                local idir = path.join(base, "IOKit")
+                if os.isdir(kdir) then
+                    target:add("sysincludedirs", kdir)
+                end
+                if os.isdir(idir) then
+                    target:add("sysincludedirs", idir)
+                end
             end
-            target:add("cxflags", "-F", path.join(sdkdir, "System/Library/Frameworks"), { force = true })
         end
 
+        -- 3. Query active Xcode macOS SDK via xcrun and add Kernel.framework + IOKit.framework headers
+        local ok, sdkroot = pcall(os.iorun, "xcrun --sdk macosx --show-sdk-path")
+        if ok and sdkroot then
+            sdkroot = sdkroot:trim()
+            local kfw = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/Headers")
+            local kfw_priv = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/PrivateHeaders")
+            local iofw = path.join(sdkroot, "System/Library/Frameworks/IOKit.framework/Headers")
+            if os.isdir(kfw) then
+                target:add("sysincludedirs", kfw)
+            end
+            if os.isdir(kfw_priv) then
+                target:add("sysincludedirs", kfw_priv)
+            end
+            if os.isdir(iofw) then
+                target:add("sysincludedirs", iofw)
+            end
+            target:add("cxflags", "-F" .. path.join(sdkroot, "System/Library/Frameworks"), { force = true })
+        end
+
+        -- 4. Also check /Library/Developer/KDKs/*.kdk if installed
         local kdks = os.dirs("/Library/Developer/KDKs/*.kdk")
         if kdks and #kdks > 0 then
             table.sort(kdks)
             local latest_kdk = kdks[#kdks]
-            local kdk_inc = path.join(latest_kdk, "System/Library/Frameworks/Kernel.framework/Headers")
-            if os.isdir(kdk_inc) then
-                target:add("cxflags", "-isystem", kdk_inc, { force = true })
+            local kdk_kfw = path.join(latest_kdk, "System/Library/Frameworks/Kernel.framework/Headers")
+            local kdk_iofw = path.join(latest_kdk, "System/Library/Frameworks/IOKit.framework/Headers")
+            if os.isdir(kdk_kfw) then
+                target:add("sysincludedirs", kdk_kfw)
+            end
+            if os.isdir(kdk_iofw) then
+                target:add("sysincludedirs", kdk_iofw)
             end
         end
     end)
