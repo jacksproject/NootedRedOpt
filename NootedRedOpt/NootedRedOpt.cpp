@@ -1197,7 +1197,9 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
     }
 
     if (!skipScan) {
+        if (gActiveFeatureMask != kFeatNone) {
         applyFramebufferAndIgpuHints(false);
+    }
     }
 }
 
@@ -1246,7 +1248,6 @@ PluginConfiguration ADDPR(config) {
         }
     }
 };
-
 void NRedOptService::updateStatusNode(
     bool igpuMatched,
     UInt32 deviceId,
