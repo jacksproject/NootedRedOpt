@@ -34,7 +34,6 @@ target("NootedRedOpt")
         end
         target:data_set("nredopt_configured", true)
 
-        -- Strip -lz if injected by any rule or previous config
         local ldflags = target:get("ldflags")
         if ldflags then
             local filtered = {}
@@ -99,6 +98,28 @@ target("NootedRedOpt")
             local lib_x86 = path.join(chosen_sdk, "Library/x86_64")
             if os.isdir(lib_x86) then
                 target:add("ldflags", "-L" .. lib_x86, { force = true })
+            end
+        end
+
+        -- Provide SDK usr/lib fallback search path so ld can resolve system stubs if -lz is passed
+        local sdk_candidates = {
+            "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+        }
+        try {
+            function ()
+                local out = os.iorun("xcrun --sdk macosx --show-sdk-path")
+                if out and #out:trim() > 0 then
+                    table.insert(sdk_candidates, 1, out:trim())
+                end
+            end
+        }
+        for _, sdkroot in ipairs(sdk_candidates) do
+            local usr_lib = path.join(sdkroot, "usr/lib")
+            if os.isdir(usr_lib) then
+                target:add("ldflags", "-L" .. usr_lib, { force = true })
+                break
             end
         end
 
