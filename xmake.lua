@@ -15,18 +15,20 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
-    -- Include Lilu headers and MacKernelSDK headers across common layout locations
+    -- Include Lilu headers first so <Headers/kern_iokit.hpp> (WIOKit) and standard
+    -- IOKit kernel headers are resolved before MacKernelSDK's PCIDriverKit headers.
     add_includedirs(
         "NootedRedOpt",
-        "Lilu",
-        "Lilu/Headers",
-        "Lilu/Lilu",
         "Lilu/Lilu/Headers",
-        "MacKernelSDK",
-        "MacKernelSDK/Headers"
+        "Lilu/Headers",
+        "Lilu",
+        "Lilu/Lilu",
+        "MacKernelSDK/Headers/Kernel",
+        "MacKernelSDK/Headers/IOKit",
+        "MacKernelSDK/Headers",
+        "MacKernelSDK"
     )
 
-    -- Fallback: detect Lilu headers dynamically if nested under another path
     on_config(function (target)
         local candidates = {
             "Lilu/Headers/kern_api.hpp",

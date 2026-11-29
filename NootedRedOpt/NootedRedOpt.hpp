@@ -8,6 +8,7 @@
 
 #include <Headers/kern_api.hpp>
 #include <Headers/kern_util.hpp>
+#include <Headers/kern_iokit.hpp>
 #include <Headers/plugin_start.hpp>
 #include <IOKit/IOService.h>
 #include <IOKit/IORegistryEntry.h>
