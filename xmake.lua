@@ -6,7 +6,6 @@ add_rules("mode.debug", "mode.release")
 local sdk_dir = os.getenv("MACKERNELSDK_DIR") or path.join(os.scriptdir(), "MacKernelSDK")
 local lilu_dir = os.getenv("LILU_DIR") or path.join(os.scriptdir(), "Lilu")
 
--- Search standard and nested Lilu layouts for Headers/kern_api.hpp
 local lilu_inc_root = nil
 local candidates = {
     lilu_dir,
@@ -33,7 +32,6 @@ if not os.isfile(lilu_start_src) then
     raise("Found Headers/kern_api.hpp at " .. lilu_inc_root .. ", but missing " .. lilu_start_src)
 end
 
--- Resolve SDK path directly from SDKROOT or standard Xcode/CommandLineTools SDK paths
 local sysroot = os.getenv("SDKROOT")
 if not sysroot or sysroot == "" then
     local sdk_paths = {
@@ -43,27 +41,6 @@ if not sysroot or sysroot == "" then
     for _, sp in ipairs(sdk_paths) do
         if os.isdir(sp) then
             sysroot = sp
-            break
-        end
-    end
-end
-
--- Locate libz from sysroot or Homebrew so ld never fails with "library 'z' not found"
-local z_lib_dir = nil
-if sysroot and sysroot ~= "" then
-    local sys_z = path.join(sysroot, "usr", "lib", "libz.tbd")
-    if os.isfile(sys_z) then
-        z_lib_dir = path.join(sysroot, "usr", "lib")
-    end
-end
-if not z_lib_dir then
-    local brew_z_dirs = {
-        "/usr/local/opt/zlib/lib",
-        "/opt/homebrew/opt/zlib/lib"
-    }
-    for _, bz in ipairs(brew_z_dirs) do
-        if os.isdir(bz) then
-            z_lib_dir = bz
             break
         end
     end
@@ -116,23 +93,29 @@ target("NootedRedOpt")
     end
     add_cxflags(table.unpack(cx_flags), {force = true})
 
-    -- Kernel extensions do not link user-space -lz; pass -Wl,-search_paths_first and optional zlib path only if found
-    local ld_flags = {
-        "-Wl,-kext",
-        "-Wl,-undefined,dynamic_lookup",
-        "-nostdlib",
-        "-lkmod",
-        "-lkmodc++",
-        "-lcc_kext",
-        "-mmacosx-version-min=15.0"
-    }
-    if z_lib_dir and z_lib_dir ~= "" then
-        table.insert(ld_flags, "-L" .. z_lib_dir)
-    end
-    if sysroot and sysroot ~= "" then
-        table.insert(ld_flags, "-Wl,-syslibroot," .. sysroot)
-    end
-    add_ldflags(table.unpack(ld_flags), {force = true})
+    on_link(function (target)
+        os.mkdir(path.directory(target:targetfile()))
+        local args = {
+            "-arch", "x86_64",
+            "-kext",
+            "-nostdlib",
+            "-undefined", "dynamic_lookup",
+            "-lkmod",
+            "-lkmodc++",
+            "-lcc_kext",
+            "-macosx_version_min", "15.0"
+        }
+        if sysroot and sysroot ~= "" then
+            table.insert(args, "-syslibroot")
+            table.insert(args, sysroot)
+        end
+        for _, obj in ipairs(target:objectfiles()) do
+            table.insert(args, obj)
+        end
+        table.insert(args, "-o")
+        table.insert(args, target:targetfile())
+        os.vrunv("ld", args)
+    end)
 
     after_build(function (target)
         local targetfile = target:targetfile()
