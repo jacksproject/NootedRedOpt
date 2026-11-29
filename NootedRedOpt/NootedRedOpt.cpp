@@ -648,12 +648,18 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         }
         gApplyCount++;
         syncServiceStatusNode();
+        if (gActiveFeatureMask != kFeatNone && checkKernelArgument("-NRedOptRegistrySync")) {
+            scheduleAsyncRegistrySync(true);
+        }
         return;
     }
 
     applyTokenExpressionLocked(expr, additive);
     gApplyCount++;
     syncServiceStatusNode();
+    if (gActiveFeatureMask != kFeatNone && checkKernelArgument("-NRedOptRegistrySync")) {
+        scheduleAsyncRegistrySync(true);
+    }
 }
 static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
     char snapshot[sizeof(gSysctlStatusBuf)];
@@ -1040,13 +1046,16 @@ static void syncServiceStatusNode() {
     }
 }
 
-static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
+static void applyRegistryHintsWorker(void* arg, wait_result_t) {
+    bool forceReapply = (arg != nullptr);
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
 
     if (gActiveFeatureMask == kFeatNone) {
-        clearDisabledFeaturePropertiesLocked();
+        gAccelNodeCount = 0;
+        optAppliedAccel = false;
+        optAppliedTuning = false;
         syncServiceStatusNode();
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
@@ -1054,134 +1063,94 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         return;
     }
 
-    if (optAppliedTuning && !forceReapply) {
-        if (optGfxAccelHints && !optAppliedAccel) {
-            UInt64 latestAccel = applyAmdAcceleratorHints(gDetectedAperture, false);
-            gAccelNodeCount = latestAccel;
-            syncServiceStatusNode();
-        }
-        if (gOptLock != nullptr) {
-            IORecursiveLockUnlock(gOptLock);
-        }
-        return;
-    }
-
-    UInt64 startUs = getCurrentTimeMicros();
-
-    if (forceReapply && gCachedPci != nullptr && gCachedFb != nullptr) {
-        populatePciAndFramebufferProperties(
-            gCachedPci,
-            gCachedFb,
-            gMatchedDeviceId,
-            gMatchedSubVendor,
-            gMatchedSubSystem,
-            gDetectedAperture,
-            gConnCount
-        );
-        gAccelNodeCount = applyAmdAcceleratorHints(gDetectedAperture, true);
-        gApplyCount++;
-        gBootApplyUs = getCurrentTimeMicros() - startUs;
-        syncServiceStatusNode();
-        if (gOptLock != nullptr) {
-            IORecursiveLockUnlock(gOptLock);
-        }
-        return;
-    }
-
-    OSDictionary* matching = IOService::serviceMatching("IOFramebuffer");
-    if (matching == nullptr) {
-        SYSLOG("NRedOpt", "Failed to create IOFramebuffer matching dictionary");
-        if (gOptLock != nullptr) {
-            IORecursiveLockUnlock(gOptLock);
-        }
-        return;
-    }
-
-    OSIterator* iter = IOService::getMatchingServices(matching);
-    matching->release();
-    if (iter == nullptr) {
-        if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "No IOFramebuffer services available yet");
-        }
-        syncServiceStatusNode();
-        if (gOptLock != nullptr) {
-            IORecursiveLockUnlock(gOptLock);
-        }
-        return;
-    }
-
-    bool matchedAnyIgpu = false;
-    IOService* service = nullptr;
-    while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-        IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
-        if (fb == nullptr) {
-            continue;
-        }
-
-        UInt32 matchedDeviceId = 0;
-        UInt16 subVendorId     = 0;
-        UInt16 subSystemId     = 0;
-        IOPCIDevice* matchedPci = findAmdRenoirParentPci(fb, matchedDeviceId, subVendorId, subSystemId);
-
-        if (matchedPci == nullptr) {
-            continue;
-        }
-
-        if (!passesBoardFilter(matchedDeviceId, subVendorId, subSystemId, true)) {
-            continue;
-        }
-
-        matchedAnyIgpu = true;
-        UInt64 apertureMB = detectIgpuApertureMB(matchedPci);
-        IOItemCount connCount = countActiveFramebufferConnections(fb);
-
-        gMatchedDeviceId  = matchedDeviceId;
-        gMatchedSubVendor = subVendorId;
-        gMatchedSubSystem = subSystemId;
-        gDetectedAperture = apertureMB;
-        gConnCount        = connCount;
-
-        if (gCachedPci == nullptr) {
-            matchedPci->retain();
-            gCachedPci = matchedPci;
-        }
-        if (gCachedFb == nullptr) {
-            fb->retain();
-            gCachedFb = fb;
-        }
-
-        populatePciAndFramebufferProperties(
-            matchedPci,
-            fb,
-            matchedDeviceId,
-            subVendorId,
-            subSystemId,
-            apertureMB,
-            connCount
-        );
-
-        if (optFastBoot) {
-            break;
+    // Read PCI / framebuffer / accelerator info safely on a dedicated kernel thread
+    // without holding gOptLock across IOKit matching or mutating live IOFramebuffer/IOAccelerator
+    // properties while WindowServer is active.
+    OSDictionary* matching = IOService::serviceMatching("IOPCIDevice");
+    if (matching != nullptr) {
+        OSIterator* iter = IOService::getMatchingServices(matching);
+        matching->release();
+        if (iter != nullptr) {
+            IOService* service = nullptr;
+            while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+                IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, service);
+                if (pci == nullptr) {
+                    continue;
+                }
+                UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
+                UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
+                if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
+                    UInt16 subVen = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
+                    UInt16 subSys = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
+                    if (!passesBoardFilter(device, subVen, subSys, false)) {
+                        continue;
+                    }
+                    gMatchedDeviceId = device;
+                    gMatchedSubVendor = subVen;
+                    gMatchedSubSystem = subSys;
+                    gDetectedAperture = detectIgpuApertureMB(pci);
+                    optAppliedTuning = true;
+                    break;
+                }
+            }
+            iter->release();
         }
     }
 
-    UInt64 tunedAccelerators = applyAmdAcceleratorHints(gDetectedAperture, forceReapply);
-    gAccelNodeCount = tunedAccelerators;
-
-    if (matchedAnyIgpu) {
-        optAppliedTuning = true;
-        gApplyCount++;
-        gBootApplyUs = getCurrentTimeMicros() - startUs;
-    }
-
+    (void)forceReapply;
     syncServiceStatusNode();
-    iter->release();
 
     if (gOptLock != nullptr) {
         IORecursiveLockUnlock(gOptLock);
     }
 }
 
+static void scheduleAsyncRegistrySync(bool forceReapply) {
+    thread_t newThread = THREAD_NULL;
+    kern_return_t kr = kernel_thread_start(
+        applyRegistryHintsWorker,
+        forceReapply ? reinterpret_cast<void*>(1) : nullptr,
+        &newThread
+    );
+    if (kr == KERN_SUCCESS && newThread != THREAD_NULL) {
+        thread_deallocate(newThread);
+    } else {
+        // Fallback if thread creation isn't available yet: only update status node safely
+        if (gOptLock != nullptr) {
+            IORecursiveLockLock(gOptLock);
+        }
+        syncServiceStatusNode();
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
+    }
+}
+
+static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
+    }
+    if (gActiveFeatureMask == kFeatNone) {
+        gAccelNodeCount = 0;
+        optAppliedAccel = false;
+        optAppliedTuning = false;
+        syncServiceStatusNode();
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
+        return;
+    }
+    syncServiceStatusNode();
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+
+    // Only touch IOKit registry on a detached kernel thread when explicitly requested
+    // via -NRedOptRegistrySync; never synchronously during boot or sysctl writes.
+    if (checkKernelArgument("-NRedOptRegistrySync")) {
+        scheduleAsyncRegistrySync(forceReapply);
+    }
+}
 void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
