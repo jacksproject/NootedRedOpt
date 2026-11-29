@@ -92,6 +92,7 @@ static char gSysctlStatusBuf[760] = "version=1.0.0 profile=disabled mask=0x000 e
 static bool gSysctlRegistered     = false;
 
 static void syncServiceStatusNode();
+static void scheduleAsyncRegistrySync(bool forceReapply);
 static void applyFramebufferAndIgpuHints(bool forceReapply);
 
 static inline UInt64 getCurrentTimeMicros() {
@@ -744,7 +745,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%u accel_nodes=%llu thermal=%d fastboot=%d amoled=%d apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
+        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%llu accel_nodes=%llu thermal=%d fastboot=%d amoled=%d apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
         gActiveProfileName,
         static_cast<unsigned int>(gActiveFeatureMask),
@@ -757,7 +758,7 @@ static void refreshSysctlSnapshot() {
         filterStr,
         kRyzenUmaBudgetMB,
         gDetectedAperture,
-        static_cast<unsigned int>(gConnCount),
+        static_cast<unsigned long long>(gConnCount),
         gAccelNodeCount,
         optThermalMgmt ? 1 : 0,
         optFastBoot ? 1 : 0,
