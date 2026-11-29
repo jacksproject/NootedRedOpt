@@ -85,7 +85,7 @@ target("NootedRedOpt")
         "-fno-common",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
-        "-mmacosx-version-min=15.0"
+        "-mmacosx-version-min=26.5"
     }
     if sysroot and sysroot ~= "" then
         table.insert(cx_flags, "-isysroot")
@@ -101,7 +101,7 @@ target("NootedRedOpt")
             "-undefined", "dynamic_lookup",
             "-lkmod",
             "-lkmodc++",
-            "-macos_version_min", "15.0"
+            "-macos_version_min", "26.5"
         }
         if sysroot and sysroot ~= "" then
             table.insert(args, "-syslibroot")
