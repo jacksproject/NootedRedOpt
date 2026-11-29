@@ -1226,7 +1226,7 @@ static KernelPatcher::KextInfo kTargetKexts[] = {
     { "org.ChefKiss.NootedRed", nullptr, 0, {}, {}, KernelPatcher::KextInfo::Unloaded }
 };
 
-static PluginConfiguration ADDPR(config) {
+PluginConfiguration ADDPR(config) {
     xStringify(PRODUCT_NAME),
     parseModuleVersion(xStringify(MODULE_VERSION)),
     LiluAPI::AllowNormal | LiluAPI::AllowInstallerRecovery | LiluAPI::AllowSafeMode,
