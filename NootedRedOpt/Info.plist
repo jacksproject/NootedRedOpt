@@ -45,7 +45,7 @@
 		<key>as.vit9696.Lilu</key>
 		<string>1.6.0</string>
 		<key>com.apple.iokit.IOAcceleratorFamily2</key>
-		<string>1.0.0</string>
+		<string>4.0.0</string>
 		<key>com.apple.iokit.IOGraphicsFamily</key>
 		<string>1.0.0</string>
 		<key>com.apple.iokit.IOPCIFamily</key>

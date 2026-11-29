@@ -62,8 +62,20 @@ target("NootedRedOpt")
         {public = true}
     )
 
-    -- In Lilu plugins, kern_start.cpp already defines ADDPR(config); compile NootedRedOpt.cpp as the plugin source
-    add_files("NootedRedOpt/NootedRedOpt.cpp")
+    -- Resolve NootedRedOpt_Entry.cpp whether placed at NootedRedOpt/NootedRedOpt_Entry.cpp
+    -- or NootedRedOpt_ReadyFiles/NootedRedOpt_Entry.cpp
+    local entry_src = "NootedRedOpt/NootedRedOpt_Entry.cpp"
+    if not os.isfile(path.join(os.scriptdir(), entry_src)) then
+        local alt_entry = "NootedRedOpt_ReadyFiles/NootedRedOpt_Entry.cpp"
+        if os.isfile(path.join(os.scriptdir(), alt_entry)) then
+            entry_src = alt_entry
+        end
+    end
+
+    add_files(
+        "NootedRedOpt/NootedRedOpt.cpp",
+        entry_src
+    )
 
     add_defines(
         "PRODUCT_NAME=NootedRedOpt",
