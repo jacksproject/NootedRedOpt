@@ -1,5 +1,5 @@
 // NootedRedOpt.cpp
-// Standalone companion kext that applies 60Hz and 512MB UMA hints for Ryzen 7 7730U (0x15E7 / 0x1638).
+// Standalone companion kext that applies 60Hz, 512MB UMA, and wake-state hints for Ryzen 7 7730U (0x15E7 / 0x1638).
 
 #include "NootedRedOpt.hpp"
 
@@ -12,12 +12,43 @@ static constexpr UInt16 kRenoirGreenSardineId2 = 0x1638;
 static constexpr UInt32 kAmdVendorId           = 0x1002;
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
+enum {
+    kNRedOptPowerStateOff = 0,
+    kNRedOptPowerStateOn  = 1,
+    kNRedOptPowerStates   = 2
+};
+
+static IOPMPowerState kPowerStates[kNRedOptPowerStates] = {
+    { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+    { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+};
+
 static bool optSmooth60Hz    = false;
 static bool optVerboseLogs   = false;
+static bool optNoSleepFix    = false;
 static bool optAppliedTuning = false;
 
-static void applyFramebuffer60HzHints() {
-    if (optAppliedTuning) {
+static UInt64 detectIgpuApertureMB(IOPCIDevice* pci) {
+    if (pci == nullptr) {
+        return 0;
+    }
+
+    UInt64 maxApertureBytes = 0;
+    IOItemCount memCount = pci->getDeviceMemoryCount();
+    for (IOItemCount i = 0; i < memCount; i++) {
+        IODeviceMemory* mem = pci->getDeviceMemoryWithIndex(i);
+        if (mem != nullptr) {
+            IOByteCount len = mem->getLength();
+            if (len > maxApertureBytes) {
+                maxApertureBytes = len;
+            }
+        }
+    }
+    return maxApertureBytes / (1024ULL * 1024ULL);
+}
+
+static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
+    if (optAppliedTuning && !forceReapply) {
         return;
     }
 
@@ -44,32 +75,45 @@ static void applyFramebuffer60HzHints() {
         }
 
         IORegistryEntry* entry = fb->getParentEntry(gIOServicePlane);
-        bool isAmdIgpu = false;
+        IOPCIDevice* matchedPci = nullptr;
+        UInt32 matchedDeviceId = 0;
+
         while (entry != nullptr) {
             IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, entry);
             if (pci != nullptr) {
                 UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
                 UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
                 if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
-                    isAmdIgpu = true;
+                    matchedPci = pci;
+                    matchedDeviceId = device;
                     break;
                 }
             }
             entry = entry->getParentEntry(gIOServicePlane);
         }
 
-        if (!isAmdIgpu) {
+        if (matchedPci == nullptr) {
             continue;
         }
 
+        UInt64 apertureMB = detectIgpuApertureMB(matchedPci);
+
+        matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+        matchedPci->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
+
         fb->setProperty("NRedOpt,60HzSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,InternalPanel60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,BacklightCurveSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
+        fb->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
 
         if (optSmooth60Hz) {
             uintptr_t currentAttr = 0;
             if (fb->getAttributeForConnection(0, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
                 if (optVerboseLogs) {
-                    DBGLOG("NRedOpt", "Framebuffer %p connection 0 refresh attr 'refr': 0x%lx", fb, currentAttr);
+                    DBGLOG("NRedOpt", "iGPU 0x%04x FB %p conn 0 attr 'refr'=0x%lx aperture=%lluMB",
+                           matchedDeviceId, fb, currentAttr, apertureMB);
                 }
             }
         }
@@ -81,7 +125,7 @@ static void applyFramebuffer60HzHints() {
 }
 
 void nredOptProcessKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t) {
-    applyFramebuffer60HzHints();
+    applyFramebufferAndIgpuHints(false);
 }
 
 bool NRedOptService::init(OSDictionary* dictionary) {
@@ -91,8 +135,10 @@ bool NRedOptService::init(OSDictionary* dictionary) {
 
     optSmooth60Hz  = checkKernelArgument("-NRedOptSmooth");
     optVerboseLogs = checkKernelArgument("-NRedOptVerbose");
+    optNoSleepFix  = checkKernelArgument("-NRedOptNoSleepFix");
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt (smooth60Hz=%d, verbose=%d)", optSmooth60Hz ? 1 : 0, optVerboseLogs ? 1 : 0);
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt (smooth60Hz=%d, verbose=%d, sleepFix=%d)",
+           optSmooth60Hz ? 1 : 0, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1);
     return true;
 }
 
@@ -112,7 +158,11 @@ bool NRedOptService::start(IOService* provider) {
         return false;
     }
 
-    applyFramebuffer60HzHints();
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, kPowerStates, kNRedOptPowerStates);
+
+    applyFramebufferAndIgpuHints(false);
 
     OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
     if (fbMatch != nullptr) {
@@ -120,7 +170,7 @@ bool NRedOptService::start(IOService* provider) {
             gIOMatchedNotification,
             fbMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
-                applyFramebuffer60HzHints();
+                applyFramebufferAndIgpuHints(false);
                 return true;
             },
             nullptr
@@ -132,6 +182,17 @@ bool NRedOptService::start(IOService* provider) {
     return true;
 }
 
+IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOService* whatDevice) {
+    if (powerStateOrdinal == kNRedOptPowerStateOn && !optNoSleepFix) {
+        if (optVerboseLogs) {
+            DBGLOG("NRedOpt", "System wake detected; re-verifying iGPU and framebuffer properties");
+        }
+        applyFramebufferAndIgpuHints(true);
+    }
+    return super::setPowerState(powerStateOrdinal, whatDevice);
+}
+
 void NRedOptService::stop(IOService* provider) {
+    PMstop();
     super::stop(provider);
 }

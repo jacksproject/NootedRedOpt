@@ -25,6 +25,7 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 
 ## Boot Arguments
 
-* `-NRedOptSmooth` — Enable 60Hz framebuffer attribute inspection and set `NRedOpt,60HzSmooth` to true.
-* `-NRedOptVerbose` — Enable verbose debug logging.
+* `-NRedOptSmooth` — Enable 60Hz framebuffer attribute inspection, internal panel 60Hz hints, and smooth backlight curve tags.
+* `-NRedOptNoSleepFix` — Disable wake-time property re-verification on `setPowerState`.
+* `-NRedOptVerbose` — Enable verbose debug logging (including BAR aperture MB and refresh attributes).
 * `-NRedOptOff` — Disable `NootedRedOpt` at startup.

@@ -25,6 +25,7 @@ public:
     IOService* probe(IOService* provider, SInt32* score) override;
     bool start(IOService* provider) override;
     void stop(IOService* provider) override;
+    IOReturn setPowerState(unsigned long powerStateOrdinal, IOService* whatDevice) override;
 };
 
 void nredOptProcessKext(void* user, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size);
