@@ -7,6 +7,12 @@ set_xmakever("2.8.0")
 
 add_rules("mode.debug", "mode.release")
 
+option("mksdk")
+    set_default("MacKernelSDK")
+    set_showmenu(true)
+    set_description("Path to acidanthera/MacKernelSDK directory")
+option_end()
+
 target("NootedRedOpt")
     set_kind("binary")
     set_arch("x86_64")
@@ -14,15 +20,10 @@ target("NootedRedOpt")
 
     add_rules("xcode.application")
     set_extension(".kext")
+    add_options("mksdk")
 
     add_includedirs(
         "NootedRedOpt",
-        "MacKernelSDK/Headers/Kernel",
-        "MacKernelSDK/Headers/IOKit",
-        "MacKernelSDK/MacKernelSDK/Headers/Kernel",
-        "MacKernelSDK/MacKernelSDK/Headers/IOKit",
-        "Lilu/MacKernelSDK/Headers/Kernel",
-        "Lilu/MacKernelSDK/Headers/IOKit",
         "Lilu/Lilu/Headers",
         "Lilu/Headers",
         "Lilu",
@@ -41,47 +42,51 @@ target("NootedRedOpt")
             end
         end
 
-        local sdk_candidates = {
-            "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
-            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
-            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-        }
-        try {
-            function ()
-                local out = os.iorun("xcrun --sdk macosx --show-sdk-path")
-                if out and #out:trim() > 0 then
-                    table.insert(sdk_candidates, 1, out:trim())
-                end
-            end
-        }
+        local opt_sdk = get_config("mksdk")
+        local env_sdk = os.getenv("MACKERNELSDK_DIR")
+        local sdk_roots = {}
+        if env_sdk and #env_sdk > 0 then
+            table.insert(sdk_roots, env_sdk)
+        end
+        if opt_sdk and #opt_sdk > 0 then
+            table.insert(sdk_roots, opt_sdk)
+        end
+        for _, d in ipairs({
+            "MacKernelSDK",
+            "Vendor/MacKernelSDK",
+            "Lilu/MacKernelSDK",
+            "../MacKernelSDK"
+        }) do
+            table.insert(sdk_roots, d)
+        end
 
-        for _, sdkroot in ipairs(sdk_candidates) do
-            if os.isdir(sdkroot) then
-                local kfw = path.join(sdkroot, "System/Library/Frameworks/Kernel.framework/Headers")
-                local iofw = path.join(sdkroot, "System/Library/Frameworks/IOKit.framework/Headers")
-                if os.isdir(kfw) then
-                    target:add("sysincludedirs", kfw)
-                end
-                if os.isdir(iofw) then
-                    target:add("sysincludedirs", iofw)
-                end
-                target:add("cxflags", "-F" .. path.join(sdkroot, "System/Library/Frameworks"), { force = true })
+        local chosen_sdk = nil
+        for _, root in ipairs(sdk_roots) do
+            if os.isdir(path.join(root, "Headers")) then
+                chosen_sdk = root
+                break
+            elseif os.isdir(path.join(root, "MacKernelSDK/Headers")) then
+                chosen_sdk = path.join(root, "MacKernelSDK")
                 break
             end
         end
 
-        local kdks = os.dirs("/Library/Developer/KDKs/*.kdk")
-        if kdks and #kdks > 0 then
-            table.sort(kdks)
-            local latest_kdk = kdks[#kdks]
-            local kdk_kfw = path.join(latest_kdk, "System/Library/Frameworks/Kernel.framework/Headers")
-            local kdk_iofw = path.join(latest_kdk, "System/Library/Frameworks/IOKit.framework/Headers")
-            if os.isdir(kdk_kfw) then
-                target:add("sysincludedirs", kdk_kfw)
+        if chosen_sdk then
+            print("Using MacKernelSDK at: " .. chosen_sdk)
+            local hdr_root = path.join(chosen_sdk, "Headers")
+            target:add("sysincludedirs", hdr_root)
+            if os.isdir(path.join(hdr_root, "Kernel")) then
+                target:add("sysincludedirs", path.join(hdr_root, "Kernel"))
             end
-            if os.isdir(kdk_iofw) then
-                target:add("sysincludedirs", kdk_iofw)
+            if os.isdir(path.join(hdr_root, "IOKit")) then
+                target:add("sysincludedirs", path.join(hdr_root, "IOKit"))
             end
+            local lib_x86 = path.join(chosen_sdk, "Library/x86_64")
+            if os.isdir(lib_x86) then
+                target:add("ldflags", "-L" .. lib_x86, { force = true })
+            end
+        else
+            print("Warning: MacKernelSDK/Headers not found in configured paths")
         end
 
         if os.isfile("NootedRedOpt/NootedRedOpt_KernelCompat.h") then
