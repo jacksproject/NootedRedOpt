@@ -1,8 +1,9 @@
 // NootedRedOpt.cpp
 // Standalone companion kext with opt-in dynamic boot-arg tokens, live writable
-// debug.nredopt sysctl control, thermal/heating management hints, and automatic
-// IORegistry property cleanup when tokens are removed for AMD Ryzen 7 7730U
-// (Renoir / Green Sardine 0x15E7 / 0x1638) on macOS Tahoe.
+// debug.nredopt sysctl control, fast single-pass boot initialization, extended
+// graphics acceleration patches, thermal management hints, and automatic IORegistry
+// property cleanup when tokens are removed for AMD Ryzen 7 7730U (0x15E7 / 0x1638)
+// on macOS Tahoe (Darwin 25).
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -29,7 +30,8 @@ enum NRedOptFeatureMask : UInt32 {
     kFeatSleepFix      = (1U << 4),
     kFeatVerboseLogs   = (1U << 5),
     kFeatThermalMgmt   = (1U << 6),
-    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt
+    kFeatFastBoot      = (1U << 7),
+    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot
 };
 
 enum {
@@ -53,7 +55,9 @@ static bool optPowerHints        = false;
 static bool optSleepFix          = false;
 static bool optVerboseLogs       = false;
 static bool optThermalMgmt       = false;
+static bool optFastBoot          = false;
 static bool optAppliedTuning     = false;
+static bool optAppliedAccel      = false;
 
 static bool optFilterSubVendor   = false;
 static UInt16 optTargetSubVendor = 0;
@@ -70,14 +74,28 @@ static UInt64 gApplyCount        = 0;
 static UInt64 gWakeCount         = 0;
 static UInt64 gKextHookHits      = 0;
 static UInt64 gFilteredSkips     = 0;
-static IORecursiveLock* gOptLock = nullptr;
-static NRedOptService* gService  = nullptr;
+static UInt64 gBootApplyUs       = 0;
 
-static char gSysctlStatusBuf[640] = "version=1.0.0 profile=disabled mask=0x00 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 hooks=0 skipped=0 applies=0 wakes=0";
+// Cached registry pointers for fast O(1) live switching and zero-walk boot re-entry
+static IOPCIDevice* gCachedPci        = nullptr;
+static IOFramebuffer* gCachedFb       = nullptr;
+static IOService* gCachedAccel        = nullptr;
+
+static IORecursiveLock* gOptLock      = nullptr;
+static NRedOptService* gService       = nullptr;
+
+static char gSysctlStatusBuf[720] = "version=1.0.0 profile=disabled mask=0x00 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static void syncServiceStatusNode();
 static void applyFramebufferAndIgpuHints(bool forceReapply);
+
+static inline UInt64 getCurrentTimeMicros() {
+    uint64_t abstime = mach_absolute_time();
+    uint64_t nanos   = 0;
+    absolutetime_to_nanoseconds(abstime, &nanos);
+    return nanos / 1000ULL;
+}
 
 static const char* amdAsicNameForDevice(UInt32 deviceId) {
     if (deviceId == kRenoirGreenSardineId1 || deviceId == kRenoirGreenSardineId2) {
@@ -173,6 +191,7 @@ static void syncFlagsFromMask(UInt32 mask, const char* label) {
     optSleepFix      = (mask & kFeatSleepFix) != 0;
     optVerboseLogs   = (mask & kFeatVerboseLogs) != 0;
     optThermalMgmt   = (mask & kFeatThermalMgmt) != 0;
+    optFastBoot      = (mask & kFeatFastBoot) != 0;
 }
 
 static void applySingleToken(const char* token, UInt32& mask) {
@@ -196,8 +215,10 @@ static void applySingleToken(const char* token, UInt32& mask) {
         mask |= kFeatVerboseLogs;
     } else if (asciiEqualCaseInsensitive(token, "thermal") || asciiEqualCaseInsensitive(token, "cool") || asciiEqualCaseInsensitive(token, "heat")) {
         mask |= kFeatThermalMgmt;
+    } else if (asciiEqualCaseInsensitive(token, "boot") || asciiEqualCaseInsensitive(token, "fast") || asciiEqualCaseInsensitive(token, "fastboot")) {
+        mask |= kFeatFastBoot;
     } else if (asciiEqualCaseInsensitive(token, "balanced")) {
-        mask |= (kFeatSmooth60Hz | kFeatGfxAccelHints | kFeatSleepFix | kFeatThermalMgmt);
+        mask |= (kFeatSmooth60Hz | kFeatGfxAccelHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot);
     } else if (asciiEqualCaseInsensitive(token, "max") || asciiEqualCaseInsensitive(token, "all")) {
         mask |= kFeatAllFeatures;
     } else {
@@ -288,6 +309,21 @@ static bool passesBoardFilter(UInt32 deviceId, UInt16 subVendorId, UInt16 subSys
     return true;
 }
 
+static void releaseCachedRegistryRefsLocked() {
+    if (gCachedPci != nullptr) {
+        gCachedPci->release();
+        gCachedPci = nullptr;
+    }
+    if (gCachedFb != nullptr) {
+        gCachedFb->release();
+        gCachedFb = nullptr;
+    }
+    if (gCachedAccel != nullptr) {
+        gCachedAccel->release();
+        gCachedAccel = nullptr;
+    }
+}
+
 static void clearPciProperties(IOPCIDevice* pci, bool clearAll) {
     if (pci == nullptr) {
         return;
@@ -306,6 +342,8 @@ static void clearPciProperties(IOPCIDevice* pci, bool clearAll) {
         pci->removeProperty("NRedOpt,AmdGfxAccelEnabled");
         pci->removeProperty("NRedOpt,AmdSdmaQueueSmoothHint");
         pci->removeProperty("NRedOpt,AmdGttDynamicPoolHint");
+        pci->removeProperty("NRedOpt,AmdPciePrefetchBarHint");
+        pci->removeProperty("NRedOpt,AmdVramApertureCoalesce");
     }
 
     if (!optThermalMgmt || clearAll) {
@@ -315,6 +353,12 @@ static void clearPciProperties(IOPCIDevice* pci, bool clearAll) {
         pci->removeProperty("NRedOpt,AmdStapmSustainedW");
         pci->removeProperty("NRedOpt,AmdGfxIdleClockGateHint");
         pci->removeProperty("NRedOpt,AmdSmuThermalCurveHint");
+    }
+
+    if (!optFastBoot || clearAll) {
+        pci->removeProperty("NRedOpt,FastBootInit");
+        pci->removeProperty("NRedOpt,AmdEarlyPspHandshakeHint");
+        pci->removeProperty("NRedOpt,AmdDeferredProbeSkip");
     }
 
     if (clearAll) {
@@ -346,11 +390,19 @@ static void clearFramebufferProperties(IOFramebuffer* fb, bool clearAll) {
     if (!optGfxAccelHints || clearAll) {
         fb->removeProperty("NRedOpt,AmdCompositorVSyncHint");
         fb->removeProperty("NRedOpt,AmdDisplaySurfaceCacheHint");
+        fb->removeProperty("NRedOpt,AmdTripleBufferSurfaceHint");
+        fb->removeProperty("NRedOpt,AmdLinearTileBlitFastPath");
+        fb->removeProperty("NRedOpt,AmdWindowServerLayerCap");
     }
 
     if (!optThermalMgmt || clearAll) {
         fb->removeProperty("NRedOpt,AmdThermalDisplayBudget");
         fb->removeProperty("NRedOpt,AmdPsrIdlePowerSaveHint");
+    }
+
+    if (!optFastBoot || clearAll) {
+        fb->removeProperty("NRedOpt,FastDisplayProbeHint");
+        fb->removeProperty("NRedOpt,SkipRedundantEdidPoll");
     }
 
     if (clearAll) {
@@ -381,6 +433,10 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,AmdThermalTargetC");
     }
 
+    if (!optFastBoot || clearAll) {
+        accel->removeProperty("NRedOpt,FastShaderWarmupHint");
+    }
+
     if (!optGfxAccelHints || clearAll) {
         accel->removeProperty("NRedOpt,GfxAccelTuned");
         accel->removeProperty("NRedOpt,IOAccelSmoothScheduling");
@@ -389,6 +445,12 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,MetalCommandQueueDepth");
         accel->removeProperty("NRedOpt,ShaderCacheCoalesceHint");
         accel->removeProperty("NRedOpt,SurfacePurgeThresholdMB");
+        accel->removeProperty("NRedOpt,IOSurfaceTextureRecycle");
+        accel->removeProperty("NRedOpt,MetalAsyncComputeQueues");
+        accel->removeProperty("NRedOpt,CoreAnimationLayerBatchHint");
+        accel->removeProperty("NRedOpt,AmdGfx9WavefrontPacking");
+        accel->removeProperty("NRedOpt,AmdZeroCopyDisplayBlit");
+        accel->removeProperty("NRedOpt,AmdRingBufferPreallocKB");
         accel->removeProperty("NRedOpt,VRAMBudgetMB");
         accel->removeProperty("NRedOpt,DetectedApertureMB");
         accel->removeProperty("NRedOpt,AmdAsicFamily");
@@ -396,59 +458,70 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,AmdMetalBatchGuard");
         accel->removeProperty("NRedOpt,AmdThermalPaceClamp");
         accel->removeProperty("NRedOpt,AmdThermalTargetC");
+        accel->removeProperty("NRedOpt,FastShaderWarmupHint");
     }
 }
 
 static void clearDisabledFeaturePropertiesLocked() {
     bool clearAll = (gActiveFeatureMask == kFeatNone);
 
-    OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
-    if (fbMatch != nullptr) {
-        OSIterator* iter = IOService::getMatchingServices(fbMatch);
-        fbMatch->release();
-        if (iter != nullptr) {
-            IOService* service = nullptr;
-            while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-                IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
-                if (fb == nullptr) {
-                    continue;
+    if (gCachedPci != nullptr || gCachedFb != nullptr) {
+        clearPciProperties(gCachedPci, clearAll);
+        clearFramebufferProperties(gCachedFb, clearAll);
+    } else {
+        OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
+        if (fbMatch != nullptr) {
+            OSIterator* iter = IOService::getMatchingServices(fbMatch);
+            fbMatch->release();
+            if (iter != nullptr) {
+                IOService* service = nullptr;
+                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+                    IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
+                    if (fb == nullptr) {
+                        continue;
+                    }
+                    UInt32 devId = 0;
+                    UInt16 subVen = 0;
+                    UInt16 subSys = 0;
+                    IOPCIDevice* pci = findAmdRenoirParentPci(fb, devId, subVen, subSys);
+                    if (pci == nullptr) {
+                        continue;
+                    }
+                    clearPciProperties(pci, clearAll);
+                    clearFramebufferProperties(fb, clearAll);
                 }
-                UInt32 devId = 0;
-                UInt16 subVen = 0;
-                UInt16 subSys = 0;
-                IOPCIDevice* pci = findAmdRenoirParentPci(fb, devId, subVen, subSys);
-                if (pci == nullptr) {
-                    continue;
-                }
-                clearPciProperties(pci, clearAll);
-                clearFramebufferProperties(fb, clearAll);
+                iter->release();
             }
-            iter->release();
         }
     }
 
-    OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
-    if (accelMatch != nullptr) {
-        OSIterator* iter = IOService::getMatchingServices(accelMatch);
-        accelMatch->release();
-        if (iter != nullptr) {
-            IOService* service = nullptr;
-            while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-                UInt32 devId = 0;
-                UInt16 subVen = 0;
-                UInt16 subSys = 0;
-                IOPCIDevice* pci = findAmdRenoirParentPci(service, devId, subVen, subSys);
-                if (pci == nullptr) {
-                    continue;
+    if (gCachedAccel != nullptr) {
+        clearAcceleratorProperties(gCachedAccel, clearAll);
+    } else {
+        OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
+        if (accelMatch != nullptr) {
+            OSIterator* iter = IOService::getMatchingServices(accelMatch);
+            accelMatch->release();
+            if (iter != nullptr) {
+                IOService* service = nullptr;
+                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
+                    UInt32 devId = 0;
+                    UInt16 subVen = 0;
+                    UInt16 subSys = 0;
+                    IOPCIDevice* pci = findAmdRenoirParentPci(service, devId, subVen, subSys);
+                    if (pci == nullptr) {
+                        continue;
+                    }
+                    clearAcceleratorProperties(service, clearAll);
                 }
-                clearAcceleratorProperties(service, clearAll);
+                iter->release();
             }
-            iter->release();
         }
     }
 
     if (!optGfxAccelHints || clearAll) {
         gAccelNodeCount = 0;
+        optAppliedAccel = false;
     }
 
     if (clearAll) {
@@ -488,6 +561,9 @@ static void resolveDynamicBootArgs() {
     }
     if (checkKernelArgument("-NRedOptThermal")) {
         extraMask |= kFeatThermalMgmt;
+    }
+    if (checkKernelArgument("-NRedOptFastBoot")) {
+        extraMask |= kFeatFastBoot;
     }
     if (checkKernelArgument("-NRedOptVerbose") || checkKernelArgument("nredopt_verbose=1")) {
         extraMask |= kFeatVerboseLogs;
@@ -641,7 +717,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s profile=%s mask=0x%02x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu thermal=%d hooks=%llu skipped=%llu applies=%llu wakes=%llu",
+        "version=%s profile=%s mask=0x%02x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu thermal=%d fastboot=%d apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
         gActiveProfileName,
         static_cast<unsigned int>(gActiveFeatureMask),
@@ -657,6 +733,8 @@ static void refreshSysctlSnapshot() {
         static_cast<unsigned int>(gConnCount),
         gAccelNodeCount,
         optThermalMgmt ? 1 : 0,
+        optFastBoot ? 1 : 0,
+        gBootApplyUs,
         gKextHookHits,
         gFilteredSkips,
         gApplyCount,
@@ -695,9 +773,70 @@ static IOItemCount countActiveFramebufferConnections(IOFramebuffer* fb) {
     return count;
 }
 
-static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB) {
+static void populateAcceleratorNodeProperties(IOService* service, UInt32 devId, UInt64 apertureMB) {
+    if (service == nullptr) {
+        return;
+    }
+
+    OSString* asicStr = OSString::withCString(amdAsicNameForDevice(devId));
+    if (asicStr != nullptr) {
+        service->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+        asicStr->release();
+    }
+
+    // Core Metal, Quartz Extreme, IOSurface texture recycling, and GFX9 wavefront acceleration hints
+    service->setProperty("NRedOpt,GfxAccelTuned", kOSBooleanTrue);
+    service->setProperty("NRedOpt,IOAccelSmoothScheduling", kOSBooleanTrue);
+    service->setProperty("NRedOpt,QuartzExtremePreferred", kOSBooleanTrue);
+    service->setProperty("NRedOpt,MetalLowMemPacing", kOSBooleanTrue);
+    service->setProperty("NRedOpt,MetalCommandQueueDepth", 2ULL, 32);
+    service->setProperty("NRedOpt,ShaderCacheCoalesceHint", kOSBooleanTrue);
+    service->setProperty("NRedOpt,SurfacePurgeThresholdMB", 384ULL, 64);
+    service->setProperty("NRedOpt,IOSurfaceTextureRecycle", kOSBooleanTrue);
+    service->setProperty("NRedOpt,MetalAsyncComputeQueues", 2ULL, 32);
+    service->setProperty("NRedOpt,CoreAnimationLayerBatchHint", kOSBooleanTrue);
+    service->setProperty("NRedOpt,AmdGfx9WavefrontPacking", kOSBooleanTrue);
+    service->setProperty("NRedOpt,AmdZeroCopyDisplayBlit", kOSBooleanTrue);
+    service->setProperty("NRedOpt,AmdRingBufferPreallocKB", 2048ULL, 64);
+    service->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
+    service->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+
+    if (optMetalSafe) {
+        service->setProperty("NRedOpt,AmdMetalBatchGuard", kOSBooleanTrue);
+    } else {
+        service->removeProperty("NRedOpt,AmdMetalBatchGuard");
+    }
+    if (optSmooth60Hz) {
+        service->setProperty("NRedOpt,VSyncFramePacing60Hz", kOSBooleanTrue);
+    } else {
+        service->removeProperty("NRedOpt,VSyncFramePacing60Hz");
+    }
+    if (optThermalMgmt) {
+        service->setProperty("NRedOpt,AmdThermalPaceClamp", kOSBooleanTrue);
+        service->setProperty("NRedOpt,AmdThermalTargetC", kThermalTargetTctlC, 32);
+    } else {
+        service->removeProperty("NRedOpt,AmdThermalPaceClamp");
+        service->removeProperty("NRedOpt,AmdThermalTargetC");
+    }
+    if (optFastBoot) {
+        service->setProperty("NRedOpt,FastShaderWarmupHint", kOSBooleanTrue);
+    } else {
+        service->removeProperty("NRedOpt,FastShaderWarmupHint");
+    }
+}
+
+static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB, bool forceReapply = false) {
     if (gActiveFeatureMask == kFeatNone || !optGfxAccelHints) {
         return 0;
+    }
+
+    // Fast path: reuse cached IOAccelerator reference without re-walking IORegistry
+    if (gCachedAccel != nullptr) {
+        if (!optAppliedAccel || forceReapply) {
+            populateAcceleratorNodeProperties(gCachedAccel, gMatchedDeviceId, apertureMB);
+            optAppliedAccel = true;
+        }
+        return 1;
     }
 
     OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
@@ -725,49 +864,117 @@ static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB) {
             continue;
         }
 
+        if (gCachedAccel == nullptr) {
+            service->retain();
+            gCachedAccel = service;
+        }
+
         tunedAccelerators++;
-
-        OSString* asicStr = OSString::withCString(amdAsicNameForDevice(devId));
-        if (asicStr != nullptr) {
-            service->setProperty("NRedOpt,AmdAsicFamily", asicStr);
-            asicStr->release();
-        }
-
-        service->setProperty("NRedOpt,GfxAccelTuned", kOSBooleanTrue);
-        service->setProperty("NRedOpt,IOAccelSmoothScheduling", kOSBooleanTrue);
-        service->setProperty("NRedOpt,QuartzExtremePreferred", kOSBooleanTrue);
-        service->setProperty("NRedOpt,MetalLowMemPacing", kOSBooleanTrue);
-        service->setProperty("NRedOpt,MetalCommandQueueDepth", 2ULL, 32);
-        service->setProperty("NRedOpt,ShaderCacheCoalesceHint", kOSBooleanTrue);
-        service->setProperty("NRedOpt,SurfacePurgeThresholdMB", 384ULL, 64);
-        service->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
-        service->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
-        if (optMetalSafe) {
-            service->setProperty("NRedOpt,AmdMetalBatchGuard", kOSBooleanTrue);
-        } else {
-            service->removeProperty("NRedOpt,AmdMetalBatchGuard");
-        }
-        if (optSmooth60Hz) {
-            service->setProperty("NRedOpt,VSyncFramePacing60Hz", kOSBooleanTrue);
-        } else {
-            service->removeProperty("NRedOpt,VSyncFramePacing60Hz");
-        }
-        if (optThermalMgmt) {
-            service->setProperty("NRedOpt,AmdThermalPaceClamp", kOSBooleanTrue);
-            service->setProperty("NRedOpt,AmdThermalTargetC", kThermalTargetTctlC, 32);
-        } else {
-            service->removeProperty("NRedOpt,AmdThermalPaceClamp");
-            service->removeProperty("NRedOpt,AmdThermalTargetC");
-        }
+        populateAcceleratorNodeProperties(service, devId, apertureMB);
+        optAppliedAccel = true;
 
         if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB metalSafe=%d smooth60=%d thermal=%d)",
-                   service->getName(), devId, apertureMB, optMetalSafe ? 1 : 0, optSmooth60Hz ? 1 : 0, optThermalMgmt ? 1 : 0);
+            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB metalSafe=%d smooth60=%d thermal=%d fastboot=%d)",
+                   service->getName(), devId, apertureMB, optMetalSafe ? 1 : 0, optSmooth60Hz ? 1 : 0, optThermalMgmt ? 1 : 0, optFastBoot ? 1 : 0);
+        }
+
+        if (optFastBoot) {
+            // Single iGPU laptop fast path: stop iterating once primary AMD IOAccelerator is tuned
+            break;
         }
     }
 
     iter->release();
     return tunedAccelerators;
+}
+
+static void populatePciAndFramebufferProperties(IOPCIDevice* matchedPci, IOFramebuffer* fb, UInt32 matchedDeviceId, UInt16 subVendorId, UInt16 subSystemId, UInt64 apertureMB, IOItemCount connCount) {
+    clearPciProperties(matchedPci, false);
+    clearFramebufferProperties(fb, false);
+
+    OSString* asicStr = OSString::withCString(amdAsicNameForDevice(matchedDeviceId));
+    if (optPowerHints) {
+        matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", kRyzenUmaBudgetMB, 64);
+        matchedPci->setProperty("NRedOpt,AmdDpmHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdUmaLocked512MB", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdGFX9ClockCapHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdCStateSafeHint", kOSBooleanTrue);
+    }
+    if (optGfxAccelHints) {
+        matchedPci->setProperty("NRedOpt,AmdGfxAccelEnabled", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdSdmaQueueSmoothHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdGttDynamicPoolHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdPciePrefetchBarHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdVramApertureCoalesce", kOSBooleanTrue);
+    }
+    if (optThermalMgmt) {
+        matchedPci->setProperty("NRedOpt,AmdThermalManaged", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdTctlTargetC", kThermalTargetTctlC, 32);
+        matchedPci->setProperty("NRedOpt,AmdTctlThrottleC", kThermalThrottleC, 32);
+        matchedPci->setProperty("NRedOpt,AmdStapmSustainedW", kThermalSustainedW, 32);
+        matchedPci->setProperty("NRedOpt,AmdGfxIdleClockGateHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdSmuThermalCurveHint", kOSBooleanTrue);
+    }
+    if (optFastBoot) {
+        matchedPci->setProperty("NRedOpt,FastBootInit", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdEarlyPspHandshakeHint", kOSBooleanTrue);
+        matchedPci->setProperty("NRedOpt,AmdDeferredProbeSkip", kOSBooleanTrue);
+    }
+    matchedPci->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
+    matchedPci->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
+    matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+    matchedPci->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
+    if (asicStr != nullptr) {
+        matchedPci->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+    }
+
+    if (optSmooth60Hz) {
+        fb->setProperty("NRedOpt,60HzSmooth", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,InternalPanel60Hz", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,BacklightCurveSmooth", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdCursorOverlaySafe", kOSBooleanTrue);
+    }
+    if (optMetalSafe) {
+        fb->setProperty("NRedOpt,AmdVcnDecSafeHint", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdMetalBatchGuard", kOSBooleanTrue);
+    }
+    if (optGfxAccelHints) {
+        fb->setProperty("NRedOpt,AmdCompositorVSyncHint", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdDisplaySurfaceCacheHint", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdTripleBufferSurfaceHint", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdLinearTileBlitFastPath", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdWindowServerLayerCap", 64ULL, 32);
+    }
+    if (optThermalMgmt) {
+        fb->setProperty("NRedOpt,AmdThermalDisplayBudget", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdPsrIdlePowerSaveHint", kOSBooleanTrue);
+    }
+    if (optFastBoot) {
+        fb->setProperty("NRedOpt,FastDisplayProbeHint", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,SkipRedundantEdidPoll", kOSBooleanTrue);
+    }
+    fb->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
+    fb->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
+    fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
+    fb->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
+    fb->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+    if (asicStr != nullptr) {
+        fb->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+        asicStr->release();
+    }
+
+    // Only inspect refresh attributes when verbose logging is active so boot-time IPC overhead stays minimal
+    if (optSmooth60Hz && optVerboseLogs) {
+        for (IOIndex idx = 0; idx < static_cast<IOIndex>(connCount); idx++) {
+            uintptr_t currentAttr = 0;
+            if (fb->getAttributeForConnection(idx, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
+                DBGLOG("NRedOpt", "AMD %s (0x%04x subsys 0x%04x:0x%04x) FB %p conn %u attr 'refr'=0x%lx aperture=%lluMB",
+                       amdAsicNameForDevice(matchedDeviceId), matchedDeviceId, subVendorId, subSystemId, fb,
+                       static_cast<unsigned int>(idx), currentAttr, apertureMB);
+            }
+        }
+    }
 }
 
 static void syncServiceStatusNode() {
@@ -801,9 +1008,35 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         return;
     }
 
+    // Fast path: already applied and not forced — only attach IOAccelerator if not yet bound
     if (optAppliedTuning && !forceReapply) {
-        UInt64 latestAccel = applyAmdAcceleratorHints(gDetectedAperture);
-        gAccelNodeCount = latestAccel;
+        if (optGfxAccelHints && !optAppliedAccel) {
+            UInt64 latestAccel = applyAmdAcceleratorHints(gDetectedAperture, false);
+            gAccelNodeCount = latestAccel;
+            syncServiceStatusNode();
+        }
+        if (gOptLock != nullptr) {
+            IORecursiveLockUnlock(gOptLock);
+        }
+        return;
+    }
+
+    UInt64 startUs = getCurrentTimeMicros();
+
+    // Fast cached re-apply path (used during live sysctl switches and system wake)
+    if (forceReapply && gCachedPci != nullptr && gCachedFb != nullptr) {
+        populatePciAndFramebufferProperties(
+            gCachedPci,
+            gCachedFb,
+            gMatchedDeviceId,
+            gMatchedSubVendor,
+            gMatchedSubSystem,
+            gDetectedAperture,
+            gConnCount
+        );
+        gAccelNodeCount = applyAmdAcceleratorHints(gDetectedAperture, true);
+        gApplyCount++;
+        gBootApplyUs = getCurrentTimeMicros() - startUs;
         syncServiceStatusNode();
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
@@ -864,87 +1097,38 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         gDetectedAperture = apertureMB;
         gConnCount        = connCount;
 
-        clearPciProperties(matchedPci, false);
-        clearFramebufferProperties(fb, false);
-
-        OSString* asicStr = OSString::withCString(amdAsicNameForDevice(matchedDeviceId));
-        if (optPowerHints) {
-            matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", kRyzenUmaBudgetMB, 64);
-            matchedPci->setProperty("NRedOpt,AmdDpmHint", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdUmaLocked512MB", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdGFX9ClockCapHint", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdCStateSafeHint", kOSBooleanTrue);
+        if (gCachedPci == nullptr) {
+            matchedPci->retain();
+            gCachedPci = matchedPci;
         }
-        if (optGfxAccelHints) {
-            matchedPci->setProperty("NRedOpt,AmdGfxAccelEnabled", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdSdmaQueueSmoothHint", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdGttDynamicPoolHint", kOSBooleanTrue);
-        }
-        if (optThermalMgmt) {
-            matchedPci->setProperty("NRedOpt,AmdThermalManaged", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdTctlTargetC", kThermalTargetTctlC, 32);
-            matchedPci->setProperty("NRedOpt,AmdTctlThrottleC", kThermalThrottleC, 32);
-            matchedPci->setProperty("NRedOpt,AmdStapmSustainedW", kThermalSustainedW, 32);
-            matchedPci->setProperty("NRedOpt,AmdGfxIdleClockGateHint", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,AmdSmuThermalCurveHint", kOSBooleanTrue);
-        }
-        matchedPci->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
-        matchedPci->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
-        matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
-        matchedPci->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
-        if (asicStr != nullptr) {
-            matchedPci->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+        if (gCachedFb == nullptr) {
+            fb->retain();
+            gCachedFb = fb;
         }
 
-        if (optSmooth60Hz) {
-            fb->setProperty("NRedOpt,60HzSmooth", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,InternalPanel60Hz", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,BacklightCurveSmooth", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,AmdCursorOverlaySafe", kOSBooleanTrue);
-        }
-        if (optMetalSafe) {
-            fb->setProperty("NRedOpt,AmdVcnDecSafeHint", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,AmdMetalBatchGuard", kOSBooleanTrue);
-        }
-        if (optGfxAccelHints) {
-            fb->setProperty("NRedOpt,AmdCompositorVSyncHint", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,AmdDisplaySurfaceCacheHint", kOSBooleanTrue);
-        }
-        if (optThermalMgmt) {
-            fb->setProperty("NRedOpt,AmdThermalDisplayBudget", kOSBooleanTrue);
-            fb->setProperty("NRedOpt,AmdPsrIdlePowerSaveHint", kOSBooleanTrue);
-        }
-        fb->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
-        fb->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
-        fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
-        fb->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
-        fb->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
-        if (asicStr != nullptr) {
-            fb->setProperty("NRedOpt,AmdAsicFamily", asicStr);
-            asicStr->release();
-        }
+        populatePciAndFramebufferProperties(
+            matchedPci,
+            fb,
+            matchedDeviceId,
+            subVendorId,
+            subSystemId,
+            apertureMB,
+            connCount
+        );
 
-        if (optSmooth60Hz) {
-            for (IOIndex idx = 0; idx < static_cast<IOIndex>(connCount); idx++) {
-                uintptr_t currentAttr = 0;
-                if (fb->getAttributeForConnection(idx, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
-                    if (optVerboseLogs) {
-                        DBGLOG("NRedOpt", "AMD %s (0x%04x subsys 0x%04x:0x%04x) FB %p conn %u attr 'refr'=0x%lx aperture=%lluMB",
-                               amdAsicNameForDevice(matchedDeviceId), matchedDeviceId, subVendorId, subSystemId, fb,
-                               static_cast<unsigned int>(idx), currentAttr, apertureMB);
-                    }
-                }
-            }
+        if (optFastBoot) {
+            // Fast boot path: stop scanning additional framebuffers once primary Ryzen iGPU FB is tuned
+            break;
         }
     }
 
-    UInt64 tunedAccelerators = applyAmdAcceleratorHints(gDetectedAperture);
+    UInt64 tunedAccelerators = applyAmdAcceleratorHints(gDetectedAperture, forceReapply);
     gAccelNodeCount = tunedAccelerators;
 
     if (matchedAnyIgpu) {
         optAppliedTuning = true;
         gApplyCount++;
+        gBootApplyUs = getCurrentTimeMicros() - startUs;
     }
 
     syncServiceStatusNode();
@@ -964,11 +1148,14 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
         DBGLOG("NRedOpt", "NootedRed kext hook hit #%llu (id=%zu slide=0x%llx size=%zu)",
                gKextHookHits, id, static_cast<unsigned long long>(slide), size);
     }
+    bool skipScan = (optAppliedTuning && optAppliedAccel);
     if (gOptLock != nullptr) {
         IORecursiveLockUnlock(gOptLock);
     }
 
-    applyFramebufferAndIgpuHints(false);
+    if (!skipScan) {
+        applyFramebufferAndIgpuHints(false);
+    }
 }
 
 void NRedOptService::updateStatusNode(
@@ -982,7 +1169,7 @@ void NRedOptService::updateStatusNode(
     UInt64 applyCount,
     UInt64 wakeCount
 ) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(28);
+    OSDictionary* statusDict = OSDictionary::withCapacity(30);
     if (statusDict == nullptr) {
         return;
     }
@@ -1027,7 +1214,14 @@ void NRedOptService::updateStatusNode(
     statusDict->setObject("SleepFixEnabled", optSleepFix ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("PowerHintsEnabled", optPowerHints ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("ThermalMgmtEnabled", optThermalMgmt ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("FastBootEnabled", optFastBoot ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("VerboseLogging", optVerboseLogs ? kOSBooleanTrue : kOSBooleanFalse);
+
+    OSNumber* applyUsNum = OSNumber::withNumber(gBootApplyUs, 64);
+    if (applyUsNum != nullptr) {
+        statusDict->setObject("LastApplyDurationUs", applyUsNum);
+        applyUsNum->release();
+    }
 
     OSNumber* tctlTargetNum = OSNumber::withNumber(optThermalMgmt ? kThermalTargetTctlC : 0ULL, 32);
     if (tctlTargetNum != nullptr) {
@@ -1131,10 +1325,11 @@ bool NRedOptService::init(OSDictionary* dictionary) {
     char filterStr[32];
     formatFilterSummary(filterStr, sizeof(filterStr));
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt state=%s (mask=0x%02x gfxAccel=%d smooth60=%d metalSafe=%d sleepFix=%d powerHints=%d thermal=%d subsysFilter=%s verbose=%d)",
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt state=%s (mask=0x%02x gfxAccel=%d smooth60=%d metalSafe=%d sleepFix=%d powerHints=%d thermal=%d fastBoot=%d subsysFilter=%s verbose=%d)",
            gActiveProfileName, static_cast<unsigned int>(gActiveFeatureMask),
            optGfxAccelHints ? 1 : 0, optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0,
-           optSleepFix ? 1 : 0, optPowerHints ? 1 : 0, optThermalMgmt ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0);
+           optSleepFix ? 1 : 0, optPowerHints ? 1 : 0, optThermalMgmt ? 1 : 0,
+           optFastBoot ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0);
     return true;
 }
 
@@ -1192,6 +1387,9 @@ bool NRedOptService::start(IOService* provider) {
             gIOMatchedNotification,
             fbMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
+                if (optAppliedTuning && optAppliedAccel) {
+                    return true;
+                }
                 applyFramebufferAndIgpuHints(false);
                 return true;
             },
@@ -1206,6 +1404,9 @@ bool NRedOptService::start(IOService* provider) {
             gIOMatchedNotification,
             accelMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
+                if (optAppliedAccel) {
+                    return true;
+                }
                 applyFramebufferAndIgpuHints(false);
                 return true;
             },
@@ -1240,6 +1441,7 @@ void NRedOptService::stop(IOService* provider) {
         IORecursiveLockLock(gOptLock);
     }
     unregisterNredOptSysctl();
+    releaseCachedRegistryRefsLocked();
     if (gService == this) {
         gService = nullptr;
     }
