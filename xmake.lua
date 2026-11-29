@@ -31,6 +31,11 @@ target("NootedRedOpt")
     )
 
     on_config(function (target)
+        if target:data("nredopt_configured") then
+            return
+        end
+        target:data_set("nredopt_configured", true)
+
         for _, p in ipairs({
             "Lilu/Headers/kern_api.hpp",
             "Lilu/Lilu/Headers/kern_api.hpp",
@@ -85,8 +90,6 @@ target("NootedRedOpt")
             if os.isdir(lib_x86) then
                 target:add("ldflags", "-L" .. lib_x86, { force = true })
             end
-        else
-            print("Warning: MacKernelSDK/Headers not found in configured paths")
         end
 
         if os.isfile("NootedRedOpt/NootedRedOpt_KernelCompat.h") then
@@ -143,6 +146,8 @@ target("NootedRedOpt")
         { modes = { "release" }, force = true }
     )
 
+    -- Under -mkernel -nostdlib, link only kernel/kmod libraries (-lkmod, -lkmodc++, -lcc_kext);
+    -- omit -lz since user-space libz is unavailable in kernel link mode.
     add_ldflags(
         "-mkernel",
         "-nostdlib",
@@ -150,7 +155,6 @@ target("NootedRedOpt")
         "-lkmod",
         "-lkmodc++",
         "-lcc_kext",
-        "-lz",
         { force = true }
     )
 
