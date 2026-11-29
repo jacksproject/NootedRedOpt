@@ -97,3 +97,7 @@ ioreg -r -c NRedOptService -l
 ## License
 
 Copyright (c) 2026 Shahin Sharkar. Licensed under the MIT License.
+
+## GitHub Actions CI Build
+
+Every push and pull request runs `.github/workflows/build.yml` on `macos-latest` using `xmake` (`-p macosx -a x86_64 -m release`) and packages `NootedRedOpt.kext` into `NootedRedOpt-release.zip` as a workflow artifact.
