@@ -25,7 +25,7 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 
 ## Live `sysctl` Switching (`debug.nredopt`)
 
-`debug.nredopt` is readable and writable (`CTLFLAG_RW`) so you can switch tokens or profiles live without rebooting:
+`debug.nredopt` is readable and writable (`CTLFLAG_RW`) so you can switch tokens or profiles live without rebooting. Removing a token with `-token` or writing `"off"` automatically removes that token's `NRedOpt,*` properties from `IOPCIDevice`, `IOFramebuffer`, and `IOAccelerator` in IORegistry:
 
 ```bash
 # Replace active mask with smooth + metal
@@ -34,10 +34,10 @@ sudo sysctl -w debug.nredopt="smooth,metal"
 # Add gfx token to the current mask
 sudo sysctl -w debug.nredopt="+gfx"
 
-# Remove smooth token live
+# Remove smooth token live (also removes NRedOpt,60HzSmooth / cursor / panel keys)
 sudo sysctl -w debug.nredopt="-smooth"
 
-# Disable all tuning live
+# Disable all tuning live (clears all NRedOpt,* properties from iGPU, FB, and IOAccelerator)
 sudo sysctl -w debug.nredopt="off"
 ```
 
@@ -55,17 +55,17 @@ By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you
 
 ### Supported Tokens for `nredopt=` and `debug.nredopt`
 
-| Token | Bit Mask | Effect |
+| Token | Bit Mask | Effect & Cleanup Scope |
 | :--- | :--- | :--- |
-| `smooth` (`60hz`) | `0x01` | 60Hz framebuffer refresh inspection, cursor overlay safe flag, internal panel 60Hz, smooth backlight curve |
-| `metal` (`metalsafe`) | `0x02` | Metal command-buffer batch guard and VCN decode safe hint |
-| `gfx` (`accel`) | `0x04` | `IOAccelerator` scheduling/Metal pacing (`QueueDepth=2`, `PurgeThreshold=384MB`) + SDMA/GTT/compositor hints |
-| `power` (`dpm`, `uma`) | `0x08` | AMD PCIe power management, DPM, GFX9 clock cap, C-state safe, and 512MB UMA hints |
+| `smooth` (`60hz`) | `0x01` | 60Hz framebuffer refresh inspection, cursor overlay safe flag, internal panel 60Hz, smooth backlight curve (`IOFramebuffer` & `IOAccelerator` VSync key) |
+| `metal` (`metalsafe`) | `0x02` | Metal command-buffer batch guard and VCN decode safe hint (`IOFramebuffer` & `IOAccelerator` batch guard key) |
+| `gfx` (`accel`) | `0x04` | `IOAccelerator` scheduling/Metal pacing (`QueueDepth=2`, `PurgeThreshold=384MB`) + SDMA/GTT/compositor hints (`IOPCIDevice`, `IOFramebuffer`, `IOAccelerator`) |
+| `power` (`dpm`, `uma`) | `0x08` | AMD PCIe power management, DPM, GFX9 clock cap, C-state safe, and 512MB UMA hints (`IOPCIDevice`) |
 | `sleep` (`wake`) | `0x10` | Re-apply active properties on system wake (`setPowerState`) |
 | `verbose` (`debug`) | `0x20` | Verbose `DBGLOG` diagnostics |
 | `balanced` | `0x01 \| 0x04 \| 0x10` (`0x15`) | Shorthand for `smooth,gfx,sleep` |
 | `max` (`all`) | `0x1f` | Shorthand for `smooth,metal,gfx,power,sleep` |
-| `off` (`none`, `0`) | `0x00` | Force all features disabled |
+| `off` (`none`, `0`) | `0x00` | Force all features disabled and strip all `NRedOpt,*` registry properties |
 
 ## Inspecting Status (`sysctl` & IORegistry)
 
