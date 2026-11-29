@@ -131,6 +131,14 @@ target("NootedRedOpt")
     before_link(function (target, opt)
         sanitize_target_libz(target, opt)
     end)
+    on_link(function (target, opt)
+        sanitize_target_libz(target, opt)
+        local linker, linkflags = target:tool("ld")
+        linkflags = strip_libz_list(linkflags)
+        local outfile = target:targetfile()
+        os.mkdir(path.directory(outfile))
+        os.vrunv(linker, table.join(linkflags, "-o", outfile, target:objectfiles()))
+    end)
     add_files(
         "NootedRedOpt/NootedRedOpt.cpp",
         "NootedRedOpt/PluginStart.cpp"
@@ -155,6 +163,7 @@ target("NootedRedOpt")
     add_ldflags(
         "-mkernel",
         "-nostdlib",
+        "-nodefaultlibs",
         "-Wl,-kext",
         "-Wl,-fatal_warnings",
         {force = true}
@@ -169,3 +178,6 @@ target("NootedRedOpt")
         os.cp("NootedRedOpt/Info.plist", path.join(contents_dir, "Info.plist"))
         os.cp(target:targetfile(), path.join(macos_dir, "NootedRedOpt"))
     end)
+```[span_1](start_span)[span_1](end_span)
+
+http://googleusercontent.com/lmdx_content/dsOycijysBNqDlspUoecihVbpddDPdBBTFFJTmlTJjbiZQCxtXECwuftYRUMJsyXLnEIyrnuVjBvGgyLqjUNPZtTpMsLZdzXryMBcVKJEXRYlZVJioRAPKCJiMqJPJoIMfvibsBQsXbQewikqqfkTavkjDVPkwtDCrlPaRWLxxudJeIpkyLhnJdrNUjOmqoBBiUHEgoLZsepTFCMkTiHYuaqviMdscYZNDwKAhUeLQmgmEILpFEnaYiJBTHQKogwdFKqJYvWvYvXiMRWqNKdxxZzMYyJYZZAmOmeCKnRVSLuhSXInBUGeeWLoXDgXwnmchMbSSTMBQjczvflLBSkexXhQujtMQCVsvxUTxSwIdwFkjKiZeJERceOuWnfDSQbsdtwFkVUgCzaIPzzDESqUIHbYCOGUfDODQGWWHygzsBCPrBzEkTKGLYdmOFTlUCXdKik1096369
