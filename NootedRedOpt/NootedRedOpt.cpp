@@ -1,9 +1,9 @@
 // NootedRedOpt.cpp
 // Standalone companion kext with opt-in dynamic boot-arg tokens, live writable
-// debug.nredopt sysctl control, fast single-pass boot initialization, extended
-// graphics acceleration patches, thermal management hints, and automatic IORegistry
-// property cleanup when tokens are removed for AMD Ryzen 7 7730U (0x15E7 / 0x1638)
-// on macOS Tahoe (Darwin 25).
+// debug.nredopt sysctl control, IPS-to-AMOLED vivid color/contrast/gamma hints,
+// fast single-pass boot initialization, extended graphics acceleration patches,
+// thermal management hints, and automatic IORegistry property cleanup when tokens
+// are removed for AMD Ryzen 7 7730U (0x15E7 / 0x1638) on macOS Tahoe (Darwin 25).
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -19,6 +19,9 @@ static constexpr UInt64 kRyzenUmaBudgetMB      = 512ULL;
 static constexpr UInt64 kThermalTargetTctlC    = 82ULL;
 static constexpr UInt64 kThermalThrottleC      = 92ULL;
 static constexpr UInt64 kThermalSustainedW     = 15ULL;
+static constexpr UInt64 kAmoledSaturationPct   = 118ULL;
+static constexpr UInt64 kAmoledContrastPct     = 108ULL;
+static constexpr UInt64 kAmoledGammaTenths     = 23ULL; // ~2.3 effective OLED-like curve
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
 enum NRedOptFeatureMask : UInt32 {
@@ -31,7 +34,8 @@ enum NRedOptFeatureMask : UInt32 {
     kFeatVerboseLogs   = (1U << 5),
     kFeatThermalMgmt   = (1U << 6),
     kFeatFastBoot      = (1U << 7),
-    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot
+    kFeatAmoledColor   = (1U << 8),
+    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatAmoledColor
 };
 
 enum {
@@ -56,6 +60,7 @@ static bool optSleepFix          = false;
 static bool optVerboseLogs       = false;
 static bool optThermalMgmt       = false;
 static bool optFastBoot          = false;
+static bool optAmoledColor       = false;
 static bool optAppliedTuning     = false;
 static bool optAppliedAccel      = false;
 
@@ -84,7 +89,7 @@ static IOService* gCachedAccel        = nullptr;
 static IORecursiveLock* gOptLock      = nullptr;
 static NRedOptService* gService       = nullptr;
 
-static char gSysctlStatusBuf[720] = "version=1.0.0 profile=disabled mask=0x00 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
+static char gSysctlStatusBuf[760] = "version=1.0.0 profile=disabled mask=0x000 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 amoled=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static void syncServiceStatusNode();
@@ -192,6 +197,7 @@ static void syncFlagsFromMask(UInt32 mask, const char* label) {
     optVerboseLogs   = (mask & kFeatVerboseLogs) != 0;
     optThermalMgmt   = (mask & kFeatThermalMgmt) != 0;
     optFastBoot      = (mask & kFeatFastBoot) != 0;
+    optAmoledColor   = (mask & kFeatAmoledColor) != 0;
 }
 
 static void applySingleToken(const char* token, UInt32& mask) {
@@ -217,6 +223,8 @@ static void applySingleToken(const char* token, UInt32& mask) {
         mask |= kFeatThermalMgmt;
     } else if (asciiEqualCaseInsensitive(token, "boot") || asciiEqualCaseInsensitive(token, "fast") || asciiEqualCaseInsensitive(token, "fastboot")) {
         mask |= kFeatFastBoot;
+    } else if (asciiEqualCaseInsensitive(token, "amoled") || asciiEqualCaseInsensitive(token, "oled") || asciiEqualCaseInsensitive(token, "vivid")) {
+        mask |= kFeatAmoledColor;
     } else if (asciiEqualCaseInsensitive(token, "balanced")) {
         mask |= (kFeatSmooth60Hz | kFeatGfxAccelHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot);
     } else if (asciiEqualCaseInsensitive(token, "max") || asciiEqualCaseInsensitive(token, "all")) {
@@ -405,6 +413,17 @@ static void clearFramebufferProperties(IOFramebuffer* fb, bool clearAll) {
         fb->removeProperty("NRedOpt,SkipRedundantEdidPoll");
     }
 
+    if (!optAmoledColor || clearAll) {
+        fb->removeProperty("NRedOpt,IpsAmoledToneEnabled");
+        fb->removeProperty("NRedOpt,AmoledVividColorBoost");
+        fb->removeProperty("NRedOpt,AmoledDeepBlackContrast");
+        fb->removeProperty("NRedOpt,AmoledGammaCurveTenths");
+        fb->removeProperty("NRedOpt,AmoledSaturationPct");
+        fb->removeProperty("NRedOpt,AmoledContrastPct");
+        fb->removeProperty("NRedOpt,AmoledColorSpaceHint");
+        fb->removeProperty("NRedOpt,IpsPanelTypeHint");
+    }
+
     if (clearAll) {
         fb->removeProperty("NRedOpt,SubSystemVendorID");
         fb->removeProperty("NRedOpt,SubSystemDeviceID");
@@ -437,6 +456,12 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,FastShaderWarmupHint");
     }
 
+    if (!optAmoledColor || clearAll) {
+        accel->removeProperty("NRedOpt,IpsAmoledLutHint");
+        accel->removeProperty("NRedOpt,AmoledSaturationPct");
+        accel->removeProperty("NRedOpt,AmoledContrastPct");
+    }
+
     if (!optGfxAccelHints || clearAll) {
         accel->removeProperty("NRedOpt,GfxAccelTuned");
         accel->removeProperty("NRedOpt,IOAccelSmoothScheduling");
@@ -459,6 +484,9 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,AmdThermalPaceClamp");
         accel->removeProperty("NRedOpt,AmdThermalTargetC");
         accel->removeProperty("NRedOpt,FastShaderWarmupHint");
+        accel->removeProperty("NRedOpt,IpsAmoledLutHint");
+        accel->removeProperty("NRedOpt,AmoledSaturationPct");
+        accel->removeProperty("NRedOpt,AmoledContrastPct");
     }
 }
 
@@ -564,6 +592,9 @@ static void resolveDynamicBootArgs() {
     }
     if (checkKernelArgument("-NRedOptFastBoot")) {
         extraMask |= kFeatFastBoot;
+    }
+    if (checkKernelArgument("-NRedOptAmoled")) {
+        extraMask |= kFeatAmoledColor;
     }
     if (checkKernelArgument("-NRedOptVerbose") || checkKernelArgument("nredopt_verbose=1")) {
         extraMask |= kFeatVerboseLogs;
@@ -717,7 +748,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s profile=%s mask=0x%02x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu thermal=%d fastboot=%d apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
+        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%u accel_nodes=%llu thermal=%d fastboot=%d amoled=%d apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
         gActiveProfileName,
         static_cast<unsigned int>(gActiveFeatureMask),
@@ -734,6 +765,7 @@ static void refreshSysctlSnapshot() {
         gAccelNodeCount,
         optThermalMgmt ? 1 : 0,
         optFastBoot ? 1 : 0,
+        optAmoledColor ? 1 : 0,
         gBootApplyUs,
         gKextHookHits,
         gFilteredSkips,
@@ -784,7 +816,6 @@ static void populateAcceleratorNodeProperties(IOService* service, UInt32 devId, 
         asicStr->release();
     }
 
-    // Core Metal, Quartz Extreme, IOSurface texture recycling, and GFX9 wavefront acceleration hints
     service->setProperty("NRedOpt,GfxAccelTuned", kOSBooleanTrue);
     service->setProperty("NRedOpt,IOAccelSmoothScheduling", kOSBooleanTrue);
     service->setProperty("NRedOpt,QuartzExtremePreferred", kOSBooleanTrue);
@@ -823,6 +854,15 @@ static void populateAcceleratorNodeProperties(IOService* service, UInt32 devId, 
     } else {
         service->removeProperty("NRedOpt,FastShaderWarmupHint");
     }
+    if (optAmoledColor) {
+        service->setProperty("NRedOpt,IpsAmoledLutHint", kOSBooleanTrue);
+        service->setProperty("NRedOpt,AmoledSaturationPct", kAmoledSaturationPct, 32);
+        service->setProperty("NRedOpt,AmoledContrastPct", kAmoledContrastPct, 32);
+    } else {
+        service->removeProperty("NRedOpt,IpsAmoledLutHint");
+        service->removeProperty("NRedOpt,AmoledSaturationPct");
+        service->removeProperty("NRedOpt,AmoledContrastPct");
+    }
 }
 
 static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB, bool forceReapply = false) {
@@ -830,7 +870,6 @@ static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB, bool forceReapply = fa
         return 0;
     }
 
-    // Fast path: reuse cached IOAccelerator reference without re-walking IORegistry
     if (gCachedAccel != nullptr) {
         if (!optAppliedAccel || forceReapply) {
             populateAcceleratorNodeProperties(gCachedAccel, gMatchedDeviceId, apertureMB);
@@ -874,12 +913,11 @@ static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB, bool forceReapply = fa
         optAppliedAccel = true;
 
         if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB metalSafe=%d smooth60=%d thermal=%d fastboot=%d)",
-                   service->getName(), devId, apertureMB, optMetalSafe ? 1 : 0, optSmooth60Hz ? 1 : 0, optThermalMgmt ? 1 : 0, optFastBoot ? 1 : 0);
+            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB amoled=%d)",
+                   service->getName(), devId, apertureMB, optAmoledColor ? 1 : 0);
         }
 
         if (optFastBoot) {
-            // Single iGPU laptop fast path: stop iterating once primary AMD IOAccelerator is tuned
             break;
         }
     }
@@ -954,6 +992,25 @@ static void populatePciAndFramebufferProperties(IOPCIDevice* matchedPci, IOFrame
         fb->setProperty("NRedOpt,FastDisplayProbeHint", kOSBooleanTrue);
         fb->setProperty("NRedOpt,SkipRedundantEdidPoll", kOSBooleanTrue);
     }
+    if (optAmoledColor) {
+        fb->setProperty("NRedOpt,IpsAmoledToneEnabled", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmoledVividColorBoost", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmoledDeepBlackContrast", kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmoledGammaCurveTenths", kAmoledGammaTenths, 32);
+        fb->setProperty("NRedOpt,AmoledSaturationPct", kAmoledSaturationPct, 32);
+        fb->setProperty("NRedOpt,AmoledContrastPct", kAmoledContrastPct, 32);
+
+        OSString* panelTypeStr = OSString::withCString("IPS-to-AMOLED-Tone");
+        if (panelTypeStr != nullptr) {
+            fb->setProperty("NRedOpt,IpsPanelTypeHint", panelTypeStr);
+            panelTypeStr->release();
+        }
+        OSString* colorSpaceStr = OSString::withCString("DisplayP3-Vivid-OLED");
+        if (colorSpaceStr != nullptr) {
+            fb->setProperty("NRedOpt,AmoledColorSpaceHint", colorSpaceStr);
+            colorSpaceStr->release();
+        }
+    }
     fb->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
     fb->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
     fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
@@ -964,7 +1021,6 @@ static void populatePciAndFramebufferProperties(IOPCIDevice* matchedPci, IOFrame
         asicStr->release();
     }
 
-    // Only inspect refresh attributes when verbose logging is active so boot-time IPC overhead stays minimal
     if (optSmooth60Hz && optVerboseLogs) {
         for (IOIndex idx = 0; idx < static_cast<IOIndex>(connCount); idx++) {
             uintptr_t currentAttr = 0;
@@ -1008,7 +1064,6 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         return;
     }
 
-    // Fast path: already applied and not forced — only attach IOAccelerator if not yet bound
     if (optAppliedTuning && !forceReapply) {
         if (optGfxAccelHints && !optAppliedAccel) {
             UInt64 latestAccel = applyAmdAcceleratorHints(gDetectedAperture, false);
@@ -1023,7 +1078,6 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
 
     UInt64 startUs = getCurrentTimeMicros();
 
-    // Fast cached re-apply path (used during live sysctl switches and system wake)
     if (forceReapply && gCachedPci != nullptr && gCachedFb != nullptr) {
         populatePciAndFramebufferProperties(
             gCachedPci,
@@ -1117,7 +1171,6 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         );
 
         if (optFastBoot) {
-            // Fast boot path: stop scanning additional framebuffers once primary Ryzen iGPU FB is tuned
             break;
         }
     }
@@ -1169,7 +1222,7 @@ void NRedOptService::updateStatusNode(
     UInt64 applyCount,
     UInt64 wakeCount
 ) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(30);
+    OSDictionary* statusDict = OSDictionary::withCapacity(34);
     if (statusDict == nullptr) {
         return;
     }
@@ -1215,7 +1268,26 @@ void NRedOptService::updateStatusNode(
     statusDict->setObject("PowerHintsEnabled", optPowerHints ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("ThermalMgmtEnabled", optThermalMgmt ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("FastBootEnabled", optFastBoot ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("AmoledToneEnabled", optAmoledColor ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("VerboseLogging", optVerboseLogs ? kOSBooleanTrue : kOSBooleanFalse);
+
+    OSNumber* satNum = OSNumber::withNumber(optAmoledColor ? kAmoledSaturationPct : 100ULL, 32);
+    if (satNum != nullptr) {
+        statusDict->setObject("AmoledSaturationPct", satNum);
+        satNum->release();
+    }
+
+    OSNumber* conNum = OSNumber::withNumber(optAmoledColor ? kAmoledContrastPct : 100ULL, 32);
+    if (conNum != nullptr) {
+        statusDict->setObject("AmoledContrastPct", conNum);
+        conNum->release();
+    }
+
+    OSNumber* gamNum = OSNumber::withNumber(optAmoledColor ? kAmoledGammaTenths : 22ULL, 32);
+    if (gamNum != nullptr) {
+        statusDict->setObject("AmoledGammaCurveTenths", gamNum);
+        gamNum->release();
+    }
 
     OSNumber* applyUsNum = OSNumber::withNumber(gBootApplyUs, 64);
     if (applyUsNum != nullptr) {
@@ -1325,11 +1397,11 @@ bool NRedOptService::init(OSDictionary* dictionary) {
     char filterStr[32];
     formatFilterSummary(filterStr, sizeof(filterStr));
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt state=%s (mask=0x%02x gfxAccel=%d smooth60=%d metalSafe=%d sleepFix=%d powerHints=%d thermal=%d fastBoot=%d subsysFilter=%s verbose=%d)",
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt state=%s (mask=0x%03x gfxAccel=%d smooth60=%d metalSafe=%d sleepFix=%d powerHints=%d thermal=%d fastBoot=%d amoled=%d subsysFilter=%s verbose=%d)",
            gActiveProfileName, static_cast<unsigned int>(gActiveFeatureMask),
            optGfxAccelHints ? 1 : 0, optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0,
            optSleepFix ? 1 : 0, optPowerHints ? 1 : 0, optThermalMgmt ? 1 : 0,
-           optFastBoot ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0);
+           optFastBoot ? 1 : 0, optAmoledColor ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0);
     return true;
 }
 
