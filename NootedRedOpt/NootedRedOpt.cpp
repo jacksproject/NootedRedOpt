@@ -21,7 +21,7 @@ static constexpr UInt64 kThermalThrottleC      = 92ULL;
 static constexpr UInt64 kThermalSustainedW     = 15ULL;
 static constexpr UInt64 kAmoledSaturationPct   = 118ULL;
 static constexpr UInt64 kAmoledContrastPct     = 108ULL;
-static constexpr UInt64 kAmoledGammaTenths     = 23ULL; // ~2.3 effective OLED-like curve
+static constexpr UInt64 kAmoledGammaTenths     = 23ULL;
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
 enum NRedOptFeatureMask : UInt32 {
@@ -81,7 +81,6 @@ static UInt64 gKextHookHits      = 0;
 static UInt64 gFilteredSkips     = 0;
 static UInt64 gBootApplyUs       = 0;
 
-// Cached registry pointers for fast O(1) live switching and zero-walk boot re-entry
 static IOPCIDevice* gCachedPci        = nullptr;
 static IOFramebuffer* gCachedFb       = nullptr;
 static IOService* gCachedAccel        = nullptr;
@@ -1210,6 +1209,47 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
         applyFramebufferAndIgpuHints(false);
     }
 }
+
+static const char* kBootargOff[] = {
+    "-NRedOptOff"
+};
+
+static const char* kBootargDebug[] = {
+    "-NRedOptVerbose"
+};
+
+static const char* kBootargBeta[] = {
+    "-NRedOptBeta"
+};
+
+static KernelPatcher::KextInfo kTargetKexts[] = {
+    { "org.ChefKiss.NootedRed", nullptr, 0, {}, {}, KernelPatcher::KextInfo::Unloaded }
+};
+
+PluginConfiguration ADDPR(config) {
+    xStringify(PRODUCT_NAME),
+    parseModuleVersion(xStringify(MODULE_VERSION)),
+    LiluAPI::AllowNormal | LiluAPI::AllowInstallerRecovery | LiluAPI::AllowSafeMode,
+    kBootargOff,
+    arrsize(kBootargOff),
+    kBootargDebug,
+    arrsize(kBootargDebug),
+    kBootargBeta,
+    arrsize(kBootargBeta),
+    KernelVersion::Catalina,
+    KernelVersion::Tahoe,
+    []() {
+        resolveDynamicBootArgs();
+        lilu.onKextLoadForce(
+            kTargetKexts,
+            arrsize(kTargetKexts),
+            [](void* user, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
+                nredOptProcessKext(user, patcher, id, slide, size);
+            },
+            nullptr
+        );
+    }
+};
 
 void NRedOptService::updateStatusNode(
     bool igpuMatched,
