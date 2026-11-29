@@ -15,8 +15,8 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
-    -- Include Lilu headers first so <Headers/kern_iokit.hpp> (WIOKit) and standard
-    -- IOKit kernel headers are resolved before MacKernelSDK's PCIDriverKit headers.
+    -- Include Lilu headers and kernel IOKit/Kernel headers from MacKernelSDK,
+    -- explicitly excluding PCIDriverKit which fails under -mkernel on macOS 26.5 SDK.
     add_includedirs(
         "NootedRedOpt",
         "Lilu/Lilu/Headers",
@@ -25,8 +25,7 @@ target("NootedRedOpt")
         "Lilu/Lilu",
         "MacKernelSDK/Headers/Kernel",
         "MacKernelSDK/Headers/IOKit",
-        "MacKernelSDK/Headers",
-        "MacKernelSDK"
+        "MacKernelSDK/Headers"
     )
 
     on_config(function (target)
