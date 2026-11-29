@@ -25,6 +25,8 @@ target("NootedRedOpt")
 
     add_defines(
         "__PCIDRIVERKIT_IOPCIDEVICE_H__",
+        "__MACKERNELSDK__",
+        "MACKERNELSDK_VERSION=1",
         "KERNEL",
         "KERNEL_PRIVATE",
         "DRIVER_PRIVATE",
@@ -53,6 +55,8 @@ target("NootedRedOpt")
             "MacKernelSDK/Headers",
             "MacKernelSDK/MacKernelSDK/Headers",
             "Lilu/MacKernelSDK/Headers",
+            "Lilu/Lilu/MacKernelSDK/Headers",
+            "Vendor/MacKernelSDK/Headers",
             "../MacKernelSDK/Headers"
         }
         for _, base in ipairs(mksdk_candidates) do
@@ -68,8 +72,9 @@ target("NootedRedOpt")
             end
         end
 
-        -- 3. Add Kernel.framework and IOKit.framework headers from the Xcode macOS 26.5 SDK
+        -- 3. Add Kernel.framework and IOKit.framework headers from the active Xcode macOS SDK
         local sdk_candidates = {
+            "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
             "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
         }
@@ -122,6 +127,7 @@ target("NootedRedOpt")
         "-fno-builtin",
         "-fno-exceptions",
         "-fno-rtti",
+        "-Wno-deprecated-declarations",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
@@ -133,6 +139,7 @@ target("NootedRedOpt")
         "-fno-builtin",
         "-fno-exceptions",
         "-fno-rtti",
+        "-Wno-deprecated-declarations",
         "-fvisibility=hidden",
         "-fvisibility-inlines-hidden",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
