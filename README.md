@@ -28,16 +28,16 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 `debug.nredopt` is readable and writable (`CTLFLAG_RW`) so you can switch tokens or profiles live without rebooting. Removing a token with `-token` or writing `"off"` automatically removes that token's `NRedOpt,*` properties from `IOPCIDevice`, `IOFramebuffer`, and `IOAccelerator` in IORegistry:
 
 ```bash
-# Replace active mask with smooth + metal
-sudo sysctl -w debug.nredopt="smooth,metal"
+# Replace active mask with smooth + thermal
+sudo sysctl -w debug.nredopt="smooth,thermal"
 
-# Add gfx token to the current mask
-sudo sysctl -w debug.nredopt="+gfx"
+# Add thermal management live to the current mask
+sudo sysctl -w debug.nredopt="+thermal"
 
-# Remove smooth token live (also removes NRedOpt,60HzSmooth / cursor / panel keys)
-sudo sysctl -w debug.nredopt="-smooth"
+# Remove thermal token live (also strips thermal properties from iGPU, FB, and IOAccelerator)
+sudo sysctl -w debug.nredopt="-thermal"
 
-# Disable all tuning live (clears all NRedOpt,* properties from iGPU, FB, and IOAccelerator)
+# Disable all tuning live (clears all NRedOpt,* properties)
 sudo sysctl -w debug.nredopt="off"
 ```
 
@@ -46,12 +46,12 @@ sudo sysctl -w debug.nredopt="off"
 By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you explicitly enable one or more tokens in `boot-args` or write to `debug.nredopt`. Combine any comma-separated tokens in a single `nredopt=` argument:
 
 * **No `nredopt=` flag (Default)** — Everything stays disabled (`profile=disabled`, `mask=0x00`, `enabled=0`). `NRedOptService` still loads so you can inspect `sysctl debug.nredopt` and `NRedOptStatus`.
-* **`nredopt=smooth`** — Enables **only** 60Hz framebuffer/display smoothness (`0x01`).
-* **`nredopt=smooth,metal`** — Enables 60Hz smoothness + Metal/VCN batch guard (`0x03`).
-* **`nredopt=smooth,metal,gfx`** — Enables 60Hz smoothness + Metal guard + `IOAccelerator` / SDMA / GTT hints (`0x07`).
-* **`nredopt=max`** — Enables all tuning features (`smooth,metal,gfx,power,sleep` -> `0x1f`).
-* **`nredopt=max,verbose`** — Enables all tuning features plus verbose kernel logging (`0x3f`).
-* **`nredopt=0x07` (Hex Bitmask)** — Combine bits directly: `0x01` = `smooth`, `0x02` = `metal`, `0x04` = `gfx`, `0x08` = `power`, `0x10` = `sleep`, `0x20` = `verbose`.
+* **`nredopt=thermal`** — Enables **only** AMD heating and thermal management hints (`0x40`).
+* **`nredopt=smooth,thermal`** — Enables 60Hz smoothness + AMD thermal management (`0x41`).
+* **`nredopt=balanced`** — Enables `smooth,gfx,sleep,thermal` (`0x55`).
+* **`nredopt=max`** — Enables all tuning features (`smooth,metal,gfx,power,sleep,thermal` -> `0x5f`).
+* **`nredopt=max,verbose`** — Enables all tuning features plus verbose kernel logging (`0x7f`).
+* **`nredopt=0x47` (Hex Bitmask)** — Combine bits directly: `0x01` = `smooth`, `0x02` = `metal`, `0x04` = `gfx`, `0x08` = `power`, `0x10` = `sleep`, `0x20` = `verbose`, `0x40` = `thermal`.
 
 ### Supported Tokens for `nredopt=` and `debug.nredopt`
 
@@ -63,8 +63,9 @@ By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you
 | `power` (`dpm`, `uma`) | `0x08` | AMD PCIe power management, DPM, GFX9 clock cap, C-state safe, and 512MB UMA hints (`IOPCIDevice`) |
 | `sleep` (`wake`) | `0x10` | Re-apply active properties on system wake (`setPowerState`) |
 | `verbose` (`debug`) | `0x20` | Verbose `DBGLOG` diagnostics |
-| `balanced` | `0x01 \| 0x04 \| 0x10` (`0x15`) | Shorthand for `smooth,gfx,sleep` |
-| `max` (`all`) | `0x1f` | Shorthand for `smooth,metal,gfx,power,sleep` |
+| `thermal` (`cool`, `heat`) | `0x40` | AMD SMU thermal envelope (`Tctl` target `82°C`, throttle `92°C`, STAPM `15W`), idle GFX clock gating, PSR display idle power save, and `IOAccelerator` thermal pace clamp (`IOPCIDevice`, `IOFramebuffer`, `IOAccelerator`) |
+| `balanced` | `0x55` | Shorthand for `smooth,gfx,sleep,thermal` |
+| `max` (`all`) | `0x5f` | Shorthand for `smooth,metal,gfx,power,sleep,thermal` |
 | `off` (`none`, `0`) | `0x00` | Force all features disabled and strip all `NRedOpt,*` registry properties |
 
 ## Inspecting Status (`sysctl` & IORegistry)
@@ -89,7 +90,7 @@ ioreg -r -c NRedOptService -l
 
 * `-NRedOptSubVendor=0x1043` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Vendor ID matches (e.g. `0x1043` for ASUS).
 * `-NRedOptSubSystem=0x1582` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Device ID matches.
-* `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptGfxAccel` / `-NRedOptPowerHints` / `-NRedOptSleepFix` / `-NRedOptVerbose` — Standalone opt-in equivalents if you prefer individual flags.
+* `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptGfxAccel` / `-NRedOptPowerHints` / `-NRedOptSleepFix` / `-NRedOptThermal` / `-NRedOptVerbose` — Standalone opt-in equivalents if you prefer individual flags.
 
 ## License
 
