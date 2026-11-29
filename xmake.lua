@@ -48,6 +48,27 @@ if not sysroot or sysroot == "" then
     end
 end
 
+-- Locate libz from sysroot or Homebrew so ld never fails with "library 'z' not found"
+local z_lib_dir = nil
+if sysroot and sysroot ~= "" then
+    local sys_z = path.join(sysroot, "usr", "lib", "libz.tbd")
+    if os.isfile(sys_z) then
+        z_lib_dir = path.join(sysroot, "usr", "lib")
+    end
+end
+if not z_lib_dir then
+    local brew_z_dirs = {
+        "/usr/local/opt/zlib/lib",
+        "/opt/homebrew/opt/zlib/lib"
+    }
+    for _, bz in ipairs(brew_z_dirs) do
+        if os.isdir(bz) then
+            z_lib_dir = bz
+            break
+        end
+    end
+end
+
 target("NootedRedOpt")
     set_kind("binary")
     set_arch("x86_64")
@@ -95,7 +116,7 @@ target("NootedRedOpt")
     end
     add_cxflags(table.unpack(cx_flags), {force = true})
 
-    -- Pass linker flags with -Wl, so xmake never drops or splits -Xlinker arguments
+    -- Kernel extensions do not link user-space -lz; pass -Wl,-search_paths_first and optional zlib path only if found
     local ld_flags = {
         "-Wl,-kext",
         "-Wl,-undefined,dynamic_lookup",
@@ -105,6 +126,9 @@ target("NootedRedOpt")
         "-lcc_kext",
         "-mmacosx-version-min=15.0"
     }
+    if z_lib_dir and z_lib_dir ~= "" then
+        table.insert(ld_flags, "-L" .. z_lib_dir)
+    end
     if sysroot and sysroot ~= "" then
         table.insert(ld_flags, "-Wl,-syslibroot," .. sysroot)
     end
