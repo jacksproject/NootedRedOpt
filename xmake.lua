@@ -149,6 +149,7 @@ target("NootedRedOpt")
     add_ldflags(
         "-mkernel",
         "-nostdlib",
+        "-lz",
         "-Wl,-kext",
         "-lkmod",
         "-lkmodc++",
