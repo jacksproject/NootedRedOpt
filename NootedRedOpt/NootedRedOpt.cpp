@@ -1245,7 +1245,6 @@ PluginConfiguration ADDPR(config) {
             );
         }
     }
-    }
 };
 
 void NRedOptService::updateStatusNode(
