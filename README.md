@@ -23,19 +23,37 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 2. Add `NootedRedOpt.kext` to `config.plist` under `Kernel -> Add` **after** `Lilu.kext` and `NootedRed.kext`.
 3. Set `MinKernel` to `25.0.0` (macOS Tahoe) if scoping to Darwin 25.
 
+## Live `sysctl` Switching (`debug.nredopt`)
+
+`debug.nredopt` is readable and writable (`CTLFLAG_RW`) so you can switch tokens or profiles live without rebooting:
+
+```bash
+# Replace active mask with smooth + metal
+sudo sysctl -w debug.nredopt="smooth,metal"
+
+# Add gfx token to the current mask
+sudo sysctl -w debug.nredopt="+gfx"
+
+# Remove smooth token live
+sudo sysctl -w debug.nredopt="-smooth"
+
+# Disable all tuning live
+sudo sysctl -w debug.nredopt="off"
+```
+
 ## Opt-In Dynamic Boot Argument (`nredopt=...`)
 
-By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you explicitly enable one or more tokens in `boot-args`. Combine any comma-separated tokens in a single `nredopt=` argument:
+By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you explicitly enable one or more tokens in `boot-args` or write to `debug.nredopt`. Combine any comma-separated tokens in a single `nredopt=` argument:
 
 * **No `nredopt=` flag (Default)** — Everything stays disabled (`profile=disabled`, `mask=0x00`, `enabled=0`). `NRedOptService` still loads so you can inspect `sysctl debug.nredopt` and `NRedOptStatus`.
 * **`nredopt=smooth`** — Enables **only** 60Hz framebuffer/display smoothness (`0x01`).
 * **`nredopt=smooth,metal`** — Enables 60Hz smoothness + Metal/VCN batch guard (`0x03`).
 * **`nredopt=smooth,metal,gfx`** — Enables 60Hz smoothness + Metal guard + `IOAccelerator` / SDMA / GTT hints (`0x07`).
-* **`nredopt=max`** — Enables all tuning features (`smooth`, `metal`, `gfx`, `power`, `sleep` -> `0x1f`).
+* **`nredopt=max`** — Enables all tuning features (`smooth,metal,gfx,power,sleep` -> `0x1f`).
 * **`nredopt=max,verbose`** — Enables all tuning features plus verbose kernel logging (`0x3f`).
 * **`nredopt=0x07` (Hex Bitmask)** — Combine bits directly: `0x01` = `smooth`, `0x02` = `metal`, `0x04` = `gfx`, `0x08` = `power`, `0x10` = `sleep`, `0x20` = `verbose`.
 
-### Supported Tokens for `nredopt=`
+### Supported Tokens for `nredopt=` and `debug.nredopt`
 
 | Token | Bit Mask | Effect |
 | :--- | :--- | :--- |
@@ -51,22 +69,12 @@ By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you
 
 ## Inspecting Status (`sysctl` & IORegistry)
 
-### Read-Only `sysctl` Node (`debug.nredopt`)
+### Read/Write `sysctl` Node (`debug.nredopt`)
 
 Query the live single-line status string directly in Terminal:
 
 ```bash
 sysctl debug.nredopt
-```
-
-Example output with no `nredopt=` boot-arg:
-```text
-debug.nredopt: version=1.0.0 profile=disabled mask=0x00 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 hooks=0 skipped=0 applies=0 wakes=0
-```
-
-Example output with `nredopt=smooth,metal`:
-```text
-debug.nredopt: version=1.0.0 profile=smooth,metal mask=0x03 enabled=1 active=1 arch=Renoir/GreenSardine device=0x1638 subsys=0x1043:0x1582 filter_sub=none vram_mb=512 aperture_mb=512 conns=1 accel_nodes=0 hooks=1 skipped=0 applies=1 wakes=0
 ```
 
 ### IORegistry Service Node (`NRedOptStatus`)
