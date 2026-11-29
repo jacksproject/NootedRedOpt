@@ -146,8 +146,6 @@ target("NootedRedOpt")
         { modes = { "release" }, force = true }
     )
 
-    -- Under -mkernel -nostdlib, link only kernel/kmod libraries (-lkmod, -lkmodc++, -lcc_kext);
-    -- omit -lz since user-space libz is unavailable in kernel link mode.
     add_ldflags(
         "-mkernel",
         "-nostdlib",
