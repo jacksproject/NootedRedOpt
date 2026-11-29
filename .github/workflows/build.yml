@@ -1,0 +1,122 @@
+name: Build and Release NootedRedOpt.kext
+
+on:
+  push:
+    branches: [ "**" ]
+    tags:
+      - "v*"
+  pull_request:
+    branches: [ "**" ]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Optional release tag (e.g., v1.0.1) to publish a GitHub Release on manual run"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout NootedRedOpt
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version and generate changelog
+        id: meta
+        run: |
+          if [ -n "${{ github.event.inputs.release_tag }}" ]; then
+            TAG="${{ github.event.inputs.release_tag }}"
+            SHOULD_RELEASE="true"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            SHOULD_RELEASE="true"
+          else
+            VERSION=$(plutil -extract CFBundleShortVersionString raw -o - NootedRedOpt/Info.plist 2>/dev/null || echo "1.0.0")
+            TAG="v${VERSION}"
+            SHOULD_RELEASE="false"
+          fi
+
+          PREV_TAG=$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || git tag --sort=-creatordate | grep -v "^${TAG}$" | head -n 1 || true)
+
+          {
+            echo "## NootedRedOpt ${TAG}"
+            echo ""
+            echo "Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (Darwin 25)** — AMD Ryzen 7 7730U (\`0x15E7\` / \`0x1638\`, 512MB UMA)."
+            echo ""
+            echo "### Changelog"
+            if [ -n "$PREV_TAG" ]; then
+              git log "${PREV_TAG}..HEAD" --pretty=format:"- %s (%h)" --no-merges
+            else
+              git log -n 20 --pretty=format:"- %s (%h)" --no-merges
+            fi
+            echo ""
+            echo ""
+            echo "### Quick Usage"
+            echo "- \`nredopt=smooth,gfx,thermal,boot\` — Enable 60Hz smoothness, extended Metal/WindowServer hints, thermal envelope, and fast-boot caching"
+            echo "- \`sysctl debug.nredopt\` — Inspect or switch tokens live (\`sudo sysctl -w debug.nredopt="+thermal"\`, \`"-smooth"\`, \`"off"\`)"
+          } > release_notes.md
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
+
+      - name: Clone Lilu and MacKernelSDK
+        run: |
+          git clone --depth=1 https://github.com/acidanthera/Lilu.git Lilu
+          git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+
+      - name: Install xmake
+        run: |
+          if ! command -v xmake >/dev/null 2>&1; then
+            brew install xmake
+          fi
+          xmake --version
+
+      - name: Configure and build NootedRedOpt.kext (release)
+        run: |
+          rm -rf build .xmake
+          xmake f -p macosx -a x86_64 -m release -y -c
+          xmake -y
+
+      - name: Package NootedRedOpt.kext and generate SHA256
+        run: |
+          KEXT_PATH="build/macosx/x86_64/release/NootedRedOpt.kext"
+          test -d "$KEXT_PATH"
+          mkdir -p dist
+          ZIP_NAME="NootedRedOpt-${{ steps.meta.outputs.tag }}-Release.zip"
+          ditto -c -k --sequesterRsrc --keepParent "$KEXT_PATH" "dist/${ZIP_NAME}"
+          shasum -a 256 "dist/${ZIP_NAME}" | tee "dist/${ZIP_NAME}.sha256"
+
+          {
+            echo ""
+            echo "### Checksum"
+            echo "\`\`\`text"
+            cat "dist/${ZIP_NAME}.sha256"
+            echo "\`\`\`"
+          } >> release_notes.md
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NootedRedOpt-${{ steps.meta.outputs.tag }}-release
+          path: |
+            dist/NootedRedOpt-*.zip
+            dist/NootedRedOpt-*.zip.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release with Changelog
+        if: steps.meta.outputs.should_release == 'true'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: NootedRedOpt ${{ steps.meta.outputs.tag }}
+          body_path: release_notes.md
+          draft: false
+          prerelease: false
+          files: |
+            dist/NootedRedOpt-*.zip
+            dist/NootedRedOpt-*.zip.sha256

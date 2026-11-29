@@ -94,10 +94,12 @@ ioreg -r -c NRedOptService -l
 * `-NRedOptSubSystem=0x1582` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Device ID matches.
 * `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptGfxAccel` / `-NRedOptPowerHints` / `-NRedOptSleepFix` / `-NRedOptThermal` / `-NRedOptFastBoot` / `-NRedOptVerbose` — Standalone opt-in equivalents if you prefer individual flags.
 
+## GitHub Actions CI & Automated Releases
+
+Every push and pull request runs `.github/workflows/build.yml` on `macos-latest` using `xmake` (`-p macosx -a x86_64 -m release`) and uploads `NootedRedOpt-release.zip` (plus its `.sha256` checksum) as a workflow artifact.
+
+Pushing a version tag (e.g., `git tag v1.0.0 && git push origin v1.0.0`) or running **Build and Release NootedRedOpt.kext** via `workflow_dispatch` with a `release_tag` automatically generates commit changelogs since the previous tag, creates a GitHub Release, and attaches `NootedRedOpt-release.zip` and `NootedRedOpt-release.zip.sha256`.
+
 ## License
 
 Copyright (c) 2026 Shahin Sharkar. Licensed under the MIT License.
-
-## GitHub Actions CI Build
-
-Every push and pull request runs `.github/workflows/build.yml` on `macos-latest` using `xmake` (`-p macosx -a x86_64 -m release`) and packages `NootedRedOpt.kext` into `NootedRedOpt-release.zip` as a workflow artifact.
