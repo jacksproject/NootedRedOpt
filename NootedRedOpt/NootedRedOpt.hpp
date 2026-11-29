@@ -11,7 +11,7 @@
 #include <Headers/plugin_start.hpp>
 #include <IOKit/IOService.h>
 #include <IOKit/IORegistryEntry.h>
-#include <IOKit/IORecursiveLock.h>
+#include <IOKit/IOLib.h>
 #include <IOKit/IOKitKeys.h>
 #include <IOKit/pwr_mgt/IOPMPowerState.h>
 #include <IOKit/pci/IOPCIDevice.h>
