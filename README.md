@@ -23,25 +23,31 @@ Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)*
 2. Add `NootedRedOpt.kext` to `config.plist` under `Kernel -> Add` **after** `Lilu.kext` and `NootedRed.kext`.
 3. Set `MinKernel` to `25.0.0` (macOS Tahoe) if scoping to Darwin 25.
 
-## Dynamic Boot Argument (`nredopt=...`)
+## Opt-In Dynamic Boot Argument (`nredopt=...`)
 
-Instead of stacking many separate flags, use `nredopt=<profile_or_hex_mask>` (plus optional `nredopt_verbose=1` or `-NRedOptVerbose` when debugging):
+By default, **all patches remain disabled (`mask=0x00`, `enabled=0`)** until you explicitly enable one or more tokens in `boot-args`. Combine any comma-separated tokens in a single `nredopt=` argument:
 
-* **No flag / `nredopt=balanced` (Default)** — Automatically enables 60Hz smoothness, Metal batch guard, `IOAccelerator` / SDMA / GTT hints, AMD UMA/DPM hints, and wake re-verification (`0x1f`).
-* **`nredopt=smooth`** — Focuses on 60Hz framebuffer/display pacing, `IOAccelerator` acceleration hints, and wake restoration (`0x15`).
-* **`nredopt=metal`** — Focuses on Metal command-buffer batch guard, `IOAccelerator` acceleration hints, AMD UMA/DPM hints, and wake restoration (`0x1e`).
-* **`nredopt=max`** — Enables all tuning features plus verbose logging (`0x3f`).
-* **`nredopt=off`** — Disables all `NootedRedOpt` tuning (`0x00`).
-* **`nredopt=0x1b` (Hex Bitmask)** — Directly sets feature bits: bit `0` (`0x01`) = Smooth60Hz, bit `1` (`0x02`) = MetalSafe, bit `2` (`0x04`) = GfxAccelHints, bit `3` (`0x08`) = PowerHints, bit `4` (`0x10`) = SleepFix, bit `5` (`0x20`) = VerboseLogs.
+* **No `nredopt=` flag (Default)** — Everything stays disabled (`profile=disabled`, `mask=0x00`, `enabled=0`). `NRedOptService` still loads so you can inspect `sysctl debug.nredopt` and `NRedOptStatus`.
+* **`nredopt=smooth`** — Enables **only** 60Hz framebuffer/display smoothness (`0x01`).
+* **`nredopt=smooth,metal`** — Enables 60Hz smoothness + Metal/VCN batch guard (`0x03`).
+* **`nredopt=smooth,metal,gfx`** — Enables 60Hz smoothness + Metal guard + `IOAccelerator` / SDMA / GTT hints (`0x07`).
+* **`nredopt=max`** — Enables all tuning features (`smooth`, `metal`, `gfx`, `power`, `sleep` -> `0x1f`).
+* **`nredopt=max,verbose`** — Enables all tuning features plus verbose kernel logging (`0x3f`).
+* **`nredopt=0x07` (Hex Bitmask)** — Combine bits directly: `0x01` = `smooth`, `0x02` = `metal`, `0x04` = `gfx`, `0x08` = `power`, `0x10` = `sleep`, `0x20` = `verbose`.
 
-## AMD Ryzen 7 7730U Specifics & Graphics Acceleration Patches
+### Supported Tokens for `nredopt=`
 
-* **ASIC & PCI IDs:** Targets AMD Radeon Vega / GFX9 integrated graphics (`0x1002:0x15E7` / `0x1002:0x1638`) and tags `NRedOpt,AmdAsicFamily` (`Renoir/GreenSardine`).
-* **Graphics Acceleration (`IOAccelerator` / Metal / QE) Smoothness:** Subscribes to `IOAccelerator` matching notifications on the AMD iGPU and injects `NRedOpt,GfxAccelTuned`, `NRedOpt,IOAccelSmoothScheduling`, `NRedOpt,QuartzExtremePreferred`, `NRedOpt,MetalLowMemPacing`, `NRedOpt,MetalCommandQueueDepth` (`2`), `NRedOpt,ShaderCacheCoalesceHint`, `NRedOpt,SurfacePurgeThresholdMB` (`384`), and `NRedOpt,VSyncFramePacing60Hz` to smooth WindowServer / Metal frame pacing under 512MB UMA.
-* **PCIe SDMA / GTT & Compositor Hints:** Publishes `NRedOpt,AmdGfxAccelEnabled`, `NRedOpt,AmdSdmaQueueSmoothHint`, and `NRedOpt,AmdGttDynamicPoolHint` on `IOPCIDevice`, plus `NRedOpt,AmdCompositorVSyncHint` and `NRedOpt,AmdDisplaySurfaceCacheHint` on `IOFramebuffer`.
-* **Optional Board / Subsystem Filtering:** Reads PCI Subsystem Vendor (`0x2C`) and Subsystem Device (`0x2E`) IDs so you can scope tuning to a specific OEM board (e.g., ASUS `0x1043`) via `-NRedOptSubVendor=` and `-NRedOptSubSystem=`.
-* **512MB UMA & DPM Hints:** Publishes `NRedOpt,AmdUmaLocked512MB`, `NRedOpt,AmdGFX9ClockCapHint`, `NRedOpt,AmdCStateSafeHint`, `NRedOpt,VRAMBudgetMB` (`512`), and `NRedOpt,DetectedApertureMB` on the matched PCIe iGPU node.
-* **NootedRed Load Telemetry:** Tracks `NootedRed` kext hook invocations (`NootedRedHookHits` and `hooks=`) whenever `nredOptProcessKext` runs.
+| Token | Bit Mask | Effect |
+| :--- | :--- | :--- |
+| `smooth` (`60hz`) | `0x01` | 60Hz framebuffer refresh inspection, cursor overlay safe flag, internal panel 60Hz, smooth backlight curve |
+| `metal` (`metalsafe`) | `0x02` | Metal command-buffer batch guard and VCN decode safe hint |
+| `gfx` (`accel`) | `0x04` | `IOAccelerator` scheduling/Metal pacing (`QueueDepth=2`, `PurgeThreshold=384MB`) + SDMA/GTT/compositor hints |
+| `power` (`dpm`, `uma`) | `0x08` | AMD PCIe power management, DPM, GFX9 clock cap, C-state safe, and 512MB UMA hints |
+| `sleep` (`wake`) | `0x10` | Re-apply active properties on system wake (`setPowerState`) |
+| `verbose` (`debug`) | `0x20` | Verbose `DBGLOG` diagnostics |
+| `balanced` | `0x01 \| 0x04 \| 0x10` (`0x15`) | Shorthand for `smooth,gfx,sleep` |
+| `max` (`all`) | `0x1f` | Shorthand for `smooth,metal,gfx,power,sleep` |
+| `off` (`none`, `0`) | `0x00` | Force all features disabled |
 
 ## Inspecting Status (`sysctl` & IORegistry)
 
@@ -53,9 +59,14 @@ Query the live single-line status string directly in Terminal:
 sysctl debug.nredopt
 ```
 
-Example output:
+Example output with no `nredopt=` boot-arg:
 ```text
-debug.nredopt: version=1.0.0 profile=balanced mask=0x1f active=1 arch=Renoir/GreenSardine device=0x1638 subsys=0x1043:0x1582 filter_sub=none vram_mb=512 aperture_mb=512 conns=1 accel_nodes=1 hooks=1 skipped=0 applies=1 wakes=0
+debug.nredopt: version=1.0.0 profile=disabled mask=0x00 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 hooks=0 skipped=0 applies=0 wakes=0
+```
+
+Example output with `nredopt=smooth,metal`:
+```text
+debug.nredopt: version=1.0.0 profile=smooth,metal mask=0x03 enabled=1 active=1 arch=Renoir/GreenSardine device=0x1638 subsys=0x1043:0x1582 filter_sub=none vram_mb=512 aperture_mb=512 conns=1 accel_nodes=0 hooks=1 skipped=0 applies=1 wakes=0
 ```
 
 ### IORegistry Service Node (`NRedOptStatus`)
@@ -66,27 +77,11 @@ Inspect the structured `NRedOptStatus` dictionary on `NRedOptService`:
 ioreg -r -c NRedOptService -l
 ```
 
-Reported keys inside `NRedOptStatus`:
-* `Version` — Kext module version string (`1.0.0`)
-* `ActiveProfile` / `ActiveFeatureMask` — Resolved dynamic profile name (`balanced`, `smooth`, `metal`, `max`, `mask`, `off`) and bitmask (`0x1f`, etc.)
-* `AmdAsicFamily` — Detected AMD ASIC family string (`Renoir/GreenSardine`)
-* `BoardSubsysFilter` — Active subsystem filter (`none`, `0x1043:*`, `*:0x1582`, or `0x1043:0x1582`)
-* `Active` — `Yes` once a matching AMD `0x15E7` / `0x1638` framebuffer has been configured
-* `GfxAccelHintsEnabled` / `Smooth60Hz` / `MetalSafeGuard` / `SleepFixEnabled` / `PowerHintsEnabled` / `VerboseLogging` — Resolved feature states
-* `TunedAcceleratorNodes` — Number of matched AMD `IOAccelerator` service nodes tuned
-* `MatchedDeviceID` / `MatchedSubVendorID` / `MatchedSubSystemID` — Detected PCI IDs
-* `VRAMBudgetMB` / `DetectedApertureMB` — Target 512MB UMA budget and largest PCI BAR aperture in MB
-* `ConnectionCount` — Active display connections inspected on `IOFramebuffer`
-* `NootedRedHookHits` / `FilteredSkips` — Hook callback counter and skipped non-matching board counter
-* `ApplyCount` / `WakeReapplyCount` — Initial apply and post-wake re-verification counters
+## Optional Board Filter & Legacy Flags
 
-## Additional / Override Boot Arguments
-
-* `nredopt=<profile|hex_mask>` — Single dynamic boot-arg for testing (`balanced`, `smooth`, `metal`, `max`, `off`, or hex mask such as `0x1f`).
-* `nredopt_verbose=1` or `-NRedOptVerbose` — Enables verbose debug logging alongside any profile.
-* `-NRedOptSubVendor=0x1043` — Only apply tweaks if the AMD iGPU PCI Subsystem Vendor ID matches (e.g. `0x1043` for ASUS; accepts `0x`-prefixed or raw hex).
-* `-NRedOptSubSystem=0x1582` — Only apply tweaks if the AMD iGPU PCI Subsystem Device ID matches (can be combined with `-NRedOptSubVendor=`).
-* `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptNoGfxAccel` / `-NRedOptNoPowerHints` / `-NRedOptNoSleepFix` / `-NRedOptOff` — Legacy or fine-grained override flags.
+* `-NRedOptSubVendor=0x1043` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Vendor ID matches (e.g. `0x1043` for ASUS).
+* `-NRedOptSubSystem=0x1582` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Device ID matches.
+* `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptGfxAccel` / `-NRedOptPowerHints` / `-NRedOptSleepFix` / `-NRedOptVerbose` — Standalone opt-in equivalents if you prefer individual flags.
 
 ## License
 
