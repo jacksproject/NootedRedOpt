@@ -15,8 +15,8 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
-    -- Include Lilu headers and kernel IOKit/Kernel headers from MacKernelSDK,
-    -- explicitly excluding PCIDriverKit which fails under -mkernel on macOS 26.5 SDK.
+    -- Include Lilu headers and Kernel/IOKit headers only (do NOT add MacKernelSDK/Headers root,
+    -- which exposes PCIDriverKit/IOPCIDevice.h and fails under -mkernel on macOS 26.5 SDK).
     add_includedirs(
         "NootedRedOpt",
         "Lilu/Lilu/Headers",
@@ -24,8 +24,15 @@ target("NootedRedOpt")
         "Lilu",
         "Lilu/Lilu",
         "MacKernelSDK/Headers/Kernel",
-        "MacKernelSDK/Headers/IOKit",
-        "MacKernelSDK/Headers"
+        "MacKernelSDK/Headers/IOKit"
+    )
+
+    -- Prevent PCIDriverKit/IOPCIDevice.h from being parsed if an SDK/SDK-overlay path reaches it
+    add_defines(
+        "__PCIDRIVERKIT_IOPCIDEVICE_H__",
+        "PRODUCT_NAME=NootedRedOpt",
+        "MODULE_VERSION=1.0.0",
+        "LILU_KEXT_VERSION=1.7.3"
     )
 
     on_config(function (target)
@@ -75,16 +82,19 @@ target("NootedRedOpt")
         { force = true }
     )
 
-    add_defines(
-        "PRODUCT_NAME=NootedRedOpt",
-        "MODULE_VERSION=1.0.0",
-        "LILU_KEXT_VERSION=1.7.3"
-    )
-
-    add_files(
+    local sources = {
         "NootedRedOpt/NootedRedOpt.cpp",
         "NootedRedOpt/NootedRedOpt_Entry.cpp"
-    )
+    }
+    for _, s in ipairs({
+        "Lilu/Lilu/Sources/kern_iokit.cpp",
+        "Lilu/Sources/kern_iokit.cpp"
+    }) do
+        if os.isfile(s) then
+            table.insert(sources, s)
+        end
+    end
+    add_files(table.unpack(sources))
 
     after_build(function (target)
         local bundle = target:targetfile()
