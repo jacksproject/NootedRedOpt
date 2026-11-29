@@ -255,7 +255,7 @@ static void applySingleToken(const char* token, UInt32& mask) {
         return;
     }
 
-    if (asciiEqualCaseInsensitive(token, "off") || asciiEqualCaseInsensitive(token, "none") || asciiEqualCaseInsensitive(token, "0")) {
+    if (asciiEqualCaseInsensitive(token, "off") || asciiEqualCaseInsensitive(token, "reset") || asciiEqualCaseInsensitive(token, "none") || asciiEqualCaseInsensitive(token, "0")) {
         mask = kFeatNone;
     } else if (asciiEqualCaseInsensitive(token, "smooth") || asciiEqualCaseInsensitive(token, "60hz")) {
         mask |= kFeatSmooth60Hz;
@@ -1502,6 +1502,24 @@ void NRedOptService::updateStatusNode(
     if (wakeNum != nullptr) {
         statusDict->setObject("WakeReapplyCount", wakeNum);
         wakeNum->release();
+    }
+
+    OSNumber* battHitsNum = OSNumber::withNumber(gBatterySaveHits, 64);
+    if (battHitsNum != nullptr) {
+        statusDict->setObject("BatterySaveHits", battHitsNum);
+        battHitsNum->release();
+    }
+
+    OSNumber* pwrEvNum = OSNumber::withNumber(gPowerStateChanges, 64);
+    if (pwrEvNum != nullptr) {
+        statusDict->setObject("PowerStateChanges", pwrEvNum);
+        pwrEvNum->release();
+    }
+
+    OSNumber* hackHitsNum = OSNumber::withNumber(gGfxHackProfileHits, 64);
+    if (hackHitsNum != nullptr) {
+        statusDict->setObject("GfxHackProfileHits", hackHitsNum);
+        hackHitsNum->release();
     }
 
     setProperty("NRedOptStatus", statusDict);
