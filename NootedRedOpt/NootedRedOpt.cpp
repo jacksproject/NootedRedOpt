@@ -1,8 +1,8 @@
 // NootedRedOpt.cpp
-// Standalone companion kext that applies 60Hz, 512MB UMA, IOAccelerator/Metal, display connection,
-// and wake-state smoothness hints for AMD Ryzen 7 7730U (Renoir / Green Sardine 0x15E7 / 0x1638)
-// on macOS Tahoe, exposing both an IORegistry status node (NRedOptStatus) and a read-only sysctl node
-// (debug.nredopt), with optional PCI subsystem vendor/device filtering.
+// Standalone companion kext that applies dynamic profile or bitmask boot-arg tuning
+// (nredopt=<profile|hex_mask>) for AMD Ryzen 7 7730U (Renoir / Green Sardine 0x15E7 / 0x1638)
+// on macOS Tahoe, exposing both an IORegistry status node (NRedOptStatus) and a read-only
+// sysctl node (debug.nredopt), with optional PCI subsystem vendor/device filtering.
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -17,6 +17,16 @@ static constexpr UInt32 kAmdVendorId           = 0x1002;
 static constexpr UInt64 kRyzenUmaBudgetMB      = 512ULL;
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
+enum NRedOptFeatureMask : UInt32 {
+    kFeatSmooth60Hz    = (1U << 0),
+    kFeatMetalSafe     = (1U << 1),
+    kFeatGfxAccelHints = (1U << 2),
+    kFeatPowerHints    = (1U << 3),
+    kFeatSleepFix      = (1U << 4),
+    kFeatVerboseLogs   = (1U << 5),
+    kFeatAllBalanced   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix
+};
+
 enum {
     kNRedOptPowerStateOff = 0,
     kNRedOptPowerStateOn  = 1,
@@ -28,12 +38,15 @@ static IOPMPowerState kPowerStates[kNRedOptPowerStates] = {
     { kIOPMPowerStateVersion1, kIOPMPowerOn, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
 };
 
-static bool optSmooth60Hz        = false;
+static UInt32 gActiveFeatureMask = kFeatAllBalanced;
+static char gActiveProfileName[32] = "balanced";
+
+static bool optSmooth60Hz        = true;
+static bool optMetalSafe         = true;
+static bool optGfxAccelHints     = true;
+static bool optPowerHints        = true;
+static bool optSleepFix          = true;
 static bool optVerboseLogs       = false;
-static bool optNoSleepFix        = false;
-static bool optNoPowerHints      = false;
-static bool optMetalSafe         = false;
-static bool optNoGfxAccelHints   = false;
 static bool optAppliedTuning     = false;
 
 static bool optFilterSubVendor   = false;
@@ -54,7 +67,7 @@ static UInt64 gFilteredSkips     = 0;
 static IORecursiveLock* gOptLock = nullptr;
 static NRedOptService* gService  = nullptr;
 
-static char gSysctlStatusBuf[540] = "version=1.0.0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 gfx_accel=1 smooth60=0 metalsafe=0 sleepfix=1 powerhints=1 hooks=0 skipped=0 applies=0 wakes=0";
+static char gSysctlStatusBuf[560] = "version=1.0.0 profile=balanced mask=0x1f active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static const char* amdAsicNameForDevice(UInt32 deviceId) {
@@ -64,27 +77,42 @@ static const char* amdAsicNameForDevice(UInt32 deviceId) {
     return "AMD-GFX9";
 }
 
-static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
-    char argBuf[64];
-    if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
+static bool asciiEqualCaseInsensitive(const char* a, const char* b) {
+    if (a == nullptr || b == nullptr) {
+        return false;
+    }
+    while (*a != '\0' && *b != '\0') {
+        char ca = *a;
+        char cb = *b;
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<char>(cb + ('a' - 'A'));
+        if (ca != cb) {
+            return false;
+        }
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
+static bool parseHexUInt32(const char* s, UInt32& outVal) {
+    if (s == nullptr) {
+        return false;
+    }
+    if (s[0] == '=') {
+        s++;
+    }
+    if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+        s += 2;
+    }
+    if (*s == '\0') {
         return false;
     }
 
-    const char* p = argBuf;
-    if (p[0] == '=') {
-        p++;
-    }
-    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) {
-        p += 2;
-    }
-    if (*p == '\0') {
-        return false;
-    }
-
-    UInt32 parsed = 0;
+    UInt64 acc = 0;
     bool anyDigit = false;
-    while (*p != '\0') {
-        char c = *p++;
+    while (*s != '\0') {
+        char c = *s++;
         UInt32 nibble = 0;
         if (c >= '0' && c <= '9') {
             nibble = static_cast<UInt32>(c - '0');
@@ -96,8 +124,8 @@ static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
             return false;
         }
         anyDigit = true;
-        parsed = (parsed << 4) | nibble;
-        if (parsed > 0xFFFFU) {
+        acc = (acc << 4) | nibble;
+        if (acc > 0xFFFFFFFFULL) {
             return false;
         }
     }
@@ -106,8 +134,97 @@ static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
         return false;
     }
 
+    outVal = static_cast<UInt32>(acc & 0xFFFFFFFFULL);
+    return true;
+}
+
+static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
+    char argBuf[64];
+    if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
+        return false;
+    }
+
+    UInt32 parsed = 0;
+    if (!parseHexUInt32(argBuf, parsed) || parsed > 0xFFFFU) {
+        return false;
+    }
+
     outVal = static_cast<UInt16>(parsed & 0xFFFFU);
     return true;
+}
+
+static void applyFeatureMask(UInt32 mask, const char* profileLabel) {
+    gActiveFeatureMask = mask;
+    strlcpy(gActiveProfileName, (profileLabel != nullptr && profileLabel[0] != '\0') ? profileLabel : "custom", sizeof(gActiveProfileName));
+
+    optSmooth60Hz    = (mask & kFeatSmooth60Hz) != 0;
+    optMetalSafe     = (mask & kFeatMetalSafe) != 0;
+    optGfxAccelHints = (mask & kFeatGfxAccelHints) != 0;
+    optPowerHints    = (mask & kFeatPowerHints) != 0;
+    optSleepFix      = (mask & kFeatSleepFix) != 0;
+    optVerboseLogs   = (mask & kFeatVerboseLogs) != 0;
+}
+
+static void resolveDynamicBootArgs() {
+    // Default auto mode enables balanced smoothness/512MB UMA/wake tuning with 0 extra flags
+    applyFeatureMask(kFeatAllBalanced, "balanced");
+
+    char modeArg[64];
+    if (PE_parse_boot_argn("nredopt", modeArg, sizeof(modeArg))) {
+        const char* val = modeArg;
+        if (val[0] == '=') {
+            val++;
+        }
+
+        if (asciiEqualCaseInsensitive(val, "off") || asciiEqualCaseInsensitive(val, "none") || asciiEqualCaseInsensitive(val, "0")) {
+            applyFeatureMask(0U, "off");
+        } else if (asciiEqualCaseInsensitive(val, "smooth") || asciiEqualCaseInsensitive(val, "60hz") || asciiEqualCaseInsensitive(val, "1")) {
+            applyFeatureMask(kFeatSmooth60Hz | kFeatGfxAccelHints | kFeatSleepFix, "smooth");
+        } else if (asciiEqualCaseInsensitive(val, "metal") || asciiEqualCaseInsensitive(val, "uma512") || asciiEqualCaseInsensitive(val, "2")) {
+            applyFeatureMask(kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix, "metal");
+        } else if (asciiEqualCaseInsensitive(val, "max") || asciiEqualCaseInsensitive(val, "all") || asciiEqualCaseInsensitive(val, "debug") || asciiEqualCaseInsensitive(val, "3")) {
+            applyFeatureMask(kFeatAllBalanced | kFeatVerboseLogs, "max");
+        } else if (asciiEqualCaseInsensitive(val, "balanced") || asciiEqualCaseInsensitive(val, "auto")) {
+            applyFeatureMask(kFeatAllBalanced, "balanced");
+        } else {
+            UInt32 customMask = 0;
+            if (parseHexUInt32(val, customMask)) {
+                applyFeatureMask(customMask, "mask");
+            }
+        }
+    }
+
+    // Optional single-flag overrides or additions
+    if (checkKernelArgument("-NRedOptVerbose") || checkKernelArgument("nredopt_verbose=1")) {
+        optVerboseLogs = true;
+        gActiveFeatureMask |= kFeatVerboseLogs;
+    }
+    if (checkKernelArgument("-NRedOptSmooth")) {
+        optSmooth60Hz = true;
+        gActiveFeatureMask |= kFeatSmooth60Hz;
+    }
+    if (checkKernelArgument("-NRedOptMetalSafe")) {
+        optMetalSafe = true;
+        gActiveFeatureMask |= kFeatMetalSafe;
+    }
+    if (checkKernelArgument("-NRedOptNoGfxAccel")) {
+        optGfxAccelHints = false;
+        gActiveFeatureMask &= ~kFeatGfxAccelHints;
+    }
+    if (checkKernelArgument("-NRedOptNoPowerHints")) {
+        optPowerHints = false;
+        gActiveFeatureMask &= ~kFeatPowerHints;
+    }
+    if (checkKernelArgument("-NRedOptNoSleepFix")) {
+        optSleepFix = false;
+        gActiveFeatureMask &= ~kFeatSleepFix;
+    }
+    if (checkKernelArgument("-NRedOptOff")) {
+        applyFeatureMask(0U, "off");
+    }
+
+    optFilterSubVendor = parseBootArgHex16("-NRedOptSubVendor", optTargetSubVendor);
+    optFilterSubSystem = parseBootArgHex16("-NRedOptSubSystem", optTargetSubSystem);
 }
 
 static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
@@ -171,8 +288,10 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu gfx_accel=%d smooth60=%d metalsafe=%d sleepfix=%d powerhints=%d hooks=%llu skipped=%llu applies=%llu wakes=%llu",
+        "version=%s profile=%s mask=0x%02x active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%u accel_nodes=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
+        gActiveProfileName,
+        static_cast<unsigned int>(gActiveFeatureMask),
         optAppliedTuning ? 1 : 0,
         amdAsicNameForDevice(gMatchedDeviceId),
         static_cast<unsigned int>(gMatchedDeviceId),
@@ -183,11 +302,6 @@ static void refreshSysctlSnapshot() {
         gDetectedAperture,
         static_cast<unsigned int>(gConnCount),
         gAccelNodeCount,
-        optNoGfxAccelHints ? 0 : 1,
-        optSmooth60Hz ? 1 : 0,
-        optMetalSafe ? 1 : 0,
-        optNoSleepFix ? 0 : 1,
-        optNoPowerHints ? 0 : 1,
         gKextHookHits,
         gFilteredSkips,
         gApplyCount,
@@ -272,7 +386,7 @@ static bool passesBoardFilter(UInt32 deviceId, UInt16 subVendorId, UInt16 subSys
 }
 
 static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB) {
-    if (optNoGfxAccelHints) {
+    if (!optGfxAccelHints) {
         return 0;
     }
 
@@ -309,7 +423,6 @@ static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB) {
             asicStr->release();
         }
 
-        // Smoothness and low-memory Metal/WindowServer hints for AMD GFX9 (512MB UMA)
         service->setProperty("NRedOpt,GfxAccelTuned", kOSBooleanTrue);
         service->setProperty("NRedOpt,IOAccelSmoothScheduling", kOSBooleanTrue);
         service->setProperty("NRedOpt,QuartzExtremePreferred", kOSBooleanTrue);
@@ -420,7 +533,7 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         gConnCount        = connCount;
 
         OSString* asicStr = OSString::withCString(amdAsicNameForDevice(matchedDeviceId));
-        if (!optNoPowerHints) {
+        if (optPowerHints) {
             matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", kRyzenUmaBudgetMB, 64);
             matchedPci->setProperty("NRedOpt,AmdDpmHint", kOSBooleanTrue);
@@ -428,7 +541,7 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
             matchedPci->setProperty("NRedOpt,AmdGFX9ClockCapHint", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,AmdCStateSafeHint", kOSBooleanTrue);
         }
-        if (!optNoGfxAccelHints) {
+        if (optGfxAccelHints) {
             matchedPci->setProperty("NRedOpt,AmdGfxAccelEnabled", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,AmdSdmaQueueSmoothHint", kOSBooleanTrue);
             matchedPci->setProperty("NRedOpt,AmdGttDynamicPoolHint", kOSBooleanTrue);
@@ -447,8 +560,8 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         fb->setProperty("NRedOpt,AmdVcnDecSafeHint", kOSBooleanTrue);
         fb->setProperty("NRedOpt,AmdMetalBatchGuard", optMetalSafe ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,AmdCursorOverlaySafe", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
-        fb->setProperty("NRedOpt,AmdCompositorVSyncHint", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
-        fb->setProperty("NRedOpt,AmdDisplaySurfaceCacheHint", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
+        fb->setProperty("NRedOpt,AmdCompositorVSyncHint", optGfxAccelHints ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,AmdDisplaySurfaceCacheHint", optGfxAccelHints ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,SubSystemVendorID", static_cast<UInt64>(subVendorId), 32);
         fb->setProperty("NRedOpt,SubSystemDeviceID", static_cast<UInt64>(subSystemId), 32);
         fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
@@ -518,7 +631,7 @@ void NRedOptService::updateStatusNode(
     UInt64 applyCount,
     UInt64 wakeCount
 ) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(21);
+    OSDictionary* statusDict = OSDictionary::withCapacity(23);
     if (statusDict == nullptr) {
         return;
     }
@@ -527,6 +640,12 @@ void NRedOptService::updateStatusNode(
     if (versionStr != nullptr) {
         statusDict->setObject("Version", versionStr);
         versionStr->release();
+    }
+
+    OSString* profileStr = OSString::withCString(gActiveProfileName);
+    if (profileStr != nullptr) {
+        statusDict->setObject("ActiveProfile", profileStr);
+        profileStr->release();
     }
 
     OSString* asicStr = OSString::withCString(amdAsicNameForDevice(deviceId));
@@ -543,12 +662,18 @@ void NRedOptService::updateStatusNode(
         filterObj->release();
     }
 
+    OSNumber* maskNum = OSNumber::withNumber(static_cast<UInt64>(gActiveFeatureMask), 32);
+    if (maskNum != nullptr) {
+        statusDict->setObject("ActiveFeatureMask", maskNum);
+        maskNum->release();
+    }
+
     statusDict->setObject("Active", igpuMatched ? kOSBooleanTrue : kOSBooleanFalse);
-    statusDict->setObject("GfxAccelHintsEnabled", optNoGfxAccelHints ? kOSBooleanFalse : kOSBooleanTrue);
+    statusDict->setObject("GfxAccelHintsEnabled", optGfxAccelHints ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("Smooth60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("MetalSafeGuard", optMetalSafe ? kOSBooleanTrue : kOSBooleanFalse);
-    statusDict->setObject("SleepFixEnabled", optNoSleepFix ? kOSBooleanFalse : kOSBooleanTrue);
-    statusDict->setObject("PowerHintsEnabled", optNoPowerHints ? kOSBooleanFalse : kOSBooleanTrue);
+    statusDict->setObject("SleepFixEnabled", optSleepFix ? kOSBooleanTrue : kOSBooleanFalse);
+    statusDict->setObject("PowerHintsEnabled", optPowerHints ? kOSBooleanTrue : kOSBooleanFalse);
     statusDict->setObject("VerboseLogging", optVerboseLogs ? kOSBooleanTrue : kOSBooleanFalse);
 
     OSNumber* devNum = OSNumber::withNumber(static_cast<UInt64>(deviceId), 32);
@@ -630,20 +755,15 @@ bool NRedOptService::init(OSDictionary* dictionary) {
         gOptLock = IORecursiveLockAlloc();
     }
 
-    optSmooth60Hz      = checkKernelArgument("-NRedOptSmooth");
-    optVerboseLogs     = checkKernelArgument("-NRedOptVerbose");
-    optNoSleepFix      = checkKernelArgument("-NRedOptNoSleepFix");
-    optNoPowerHints    = checkKernelArgument("-NRedOptNoPowerHints");
-    optMetalSafe       = checkKernelArgument("-NRedOptMetalSafe");
-    optNoGfxAccelHints = checkKernelArgument("-NRedOptNoGfxAccel");
-    optFilterSubVendor = parseBootArgHex16("-NRedOptSubVendor", optTargetSubVendor);
-    optFilterSubSystem = parseBootArgHex16("-NRedOptSubSystem", optTargetSubSystem);
+    resolveDynamicBootArgs();
 
     char filterStr[32];
     formatFilterSummary(filterStr, sizeof(filterStr));
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt for AMD Ryzen 7 7730U (gfxAccel=%d, smooth60Hz=%d, metalSafe=%d, subsysFilter=%s, verbose=%d, sleepFix=%d, powerHints=%d)",
-           optNoGfxAccelHints ? 0 : 1, optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1, optNoPowerHints ? 0 : 1);
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt profile=%s (mask=0x%02x gfxAccel=%d smooth60=%d metalSafe=%d sleepFix=%d powerHints=%d subsysFilter=%s verbose=%d)",
+           gActiveProfileName, static_cast<unsigned int>(gActiveFeatureMask),
+           optGfxAccelHints ? 1 : 0, optSmooth60Hz ? 1 : 0, optMetalSafe ? 1 : 0,
+           optSleepFix ? 1 : 0, optPowerHints ? 1 : 0, filterStr, optVerboseLogs ? 1 : 0);
     return true;
 }
 
@@ -656,7 +776,7 @@ void NRedOptService::free() {
 }
 
 IOService* NRedOptService::probe(IOService* provider, SInt32* score) {
-    if (checkKernelArgument("-NRedOptOff")) {
+    if (gActiveFeatureMask == 0U || checkKernelArgument("-NRedOptOff")) {
         return nullptr;
     }
     return super::probe(provider, score);
@@ -728,7 +848,7 @@ bool NRedOptService::start(IOService* provider) {
 }
 
 IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOService* whatDevice) {
-    if (powerStateOrdinal == kNRedOptPowerStateOn && !optNoSleepFix) {
+    if (powerStateOrdinal == kNRedOptPowerStateOn && optSleepFix) {
         if (gOptLock != nullptr) {
             IORecursiveLockLock(gOptLock);
         }
