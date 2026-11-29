@@ -17,8 +17,6 @@ target("NootedRedOpt")
     set_kind("binary")
     set_arch("x86_64")
     set_plat("macosx")
-
-    add_rules("xcode.application")
     set_extension(".kext")
     add_options("mksdk")
 
@@ -35,6 +33,18 @@ target("NootedRedOpt")
             return
         end
         target:data_set("nredopt_configured", true)
+
+        -- Strip -lz if injected by any rule or previous config
+        local ldflags = target:get("ldflags")
+        if ldflags then
+            local filtered = {}
+            for _, flg in ipairs(ldflags) do
+                if flg ~= "-lz" and flg ~= "-Wl,-lz" then
+                    table.insert(filtered, flg)
+                end
+            end
+            target:set("ldflags", filtered)
+        end
 
         for _, p in ipairs({
             "Lilu/Headers/kern_api.hpp",
@@ -149,7 +159,6 @@ target("NootedRedOpt")
     add_ldflags(
         "-mkernel",
         "-nostdlib",
-        "-lz",
         "-Wl,-kext",
         "-lkmod",
         "-lkmodc++",
