@@ -15,8 +15,6 @@ target("NootedRedOpt")
     add_rules("xcode.application")
     set_extension(".kext")
 
-    -- Include Lilu headers and Kernel/IOKit headers only (do NOT add MacKernelSDK/Headers root,
-    -- which exposes PCIDriverKit/IOPCIDevice.h and fails under -mkernel on macOS 26.5 SDK).
     add_includedirs(
         "NootedRedOpt",
         "Lilu/Lilu/Headers",
@@ -27,7 +25,6 @@ target("NootedRedOpt")
         "MacKernelSDK/Headers/IOKit"
     )
 
-    -- Prevent PCIDriverKit/IOPCIDevice.h from being parsed if an SDK/SDK-overlay path reaches it
     add_defines(
         "__PCIDRIVERKIT_IOPCIDEVICE_H__",
         "PRODUCT_NAME=NootedRedOpt",
@@ -44,6 +41,26 @@ target("NootedRedOpt")
         for _, p in ipairs(candidates) do
             if os.isfile(p) then
                 target:add("includedirs", path.directory(path.directory(p)))
+            end
+        end
+
+        -- Add Kernel.framework headers from the active macOS SDK and any installed KDK
+        local sdkdir = "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk"
+        if os.isdir(sdkdir) then
+            local kfw = path.join(sdkdir, "System/Library/Frameworks/Kernel.framework/Headers")
+            if os.isdir(kfw) then
+                target:add("cxflags", "-isystem", kfw, { force = true })
+            end
+            target:add("cxflags", "-F", path.join(sdkdir, "System/Library/Frameworks"), { force = true })
+        end
+
+        local kdks = os.dirs("/Library/Developer/KDKs/*.kdk")
+        if kdks and #kdks > 0 then
+            table.sort(kdks)
+            local latest_kdk = kdks[#kdks]
+            local kdk_inc = path.join(latest_kdk, "System/Library/Frameworks/Kernel.framework/Headers")
+            if os.isdir(kdk_inc) then
+                target:add("cxflags", "-isystem", kdk_inc, { force = true })
             end
         end
     end)
