@@ -184,6 +184,40 @@ static bool parseHexUInt32(const char* s, UInt32& outVal) {
     return true;
 }
 
+static UInt64 parseBootArgUInt64OrDefault(const char* prefix, UInt64 defaultVal, UInt64 minVal, UInt64 maxVal) {
+    char argBuf[64];
+    if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
+        return defaultVal;
+    }
+    const char* s = argBuf;
+    if (s[0] == '=') {
+        s++;
+    }
+    if (*s == '\0') {
+        return defaultVal;
+    }
+    UInt64 acc = 0;
+    bool anyDigit = false;
+    while (*s != '\0') {
+        char c = *s++;
+        if (c < '0' || c > '9') {
+            return defaultVal;
+        }
+        anyDigit = true;
+        acc = (acc * 10ULL) + static_cast<UInt64>(c - '0');
+    }
+    if (!anyDigit) {
+        return defaultVal;
+    }
+    if (acc < minVal) return minVal;
+    if (acc > maxVal) return maxVal;
+    return acc;
+}
+
+static UInt64 gShaderQueueDepthOverride = kGfxShaderQueueDepth;
+static UInt64 gTileCacheMbOverride    = kGfxTileCacheMB;
+static UInt64 gSdmaBurstKbOverride    = kGfxSdmaBurstKB;
+
 static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
     char argBuf[64];
     if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
@@ -634,6 +668,10 @@ static void resolveDynamicBootArgs() {
         syncFlagsFromMask(kFeatNone, "off");
     }
 
+    gShaderQueueDepthOverride = parseBootArgUInt64OrDefault("-NRedOptShaderQueue", kGfxShaderQueueDepth, 1ULL, 16ULL);
+    gTileCacheMbOverride    = parseBootArgUInt64OrDefault("-NRedOptTileCacheMB", kGfxTileCacheMB, 32ULL, 1024ULL);
+    gSdmaBurstKbOverride    = parseBootArgUInt64OrDefault("-NRedOptSdmaBurstKB", kGfxSdmaBurstKB, 256ULL, 32768ULL);
+
     optFilterSubVendor = parseBootArgHex16("-NRedOptSubVendor", optTargetSubVendor);
     optFilterSubSystem = parseBootArgHex16("-NRedOptSubSystem", optTargetSubSystem);
 }
@@ -795,8 +833,8 @@ static void refreshSysctlSnapshot() {
         optBatterySave ? 1 : 0,
         optBatterySave ? kBatteryIdlePowerMW : 0ULL,
         optGfxHacks ? 1 : 0,
-        optGfxHacks ? kGfxTileCacheMB : 0ULL,
-        optGfxHacks ? kGfxSdmaBurstKB : 0ULL,
+        optGfxHacks ? gTileCacheMbOverride : 0ULL,
+        optGfxHacks ? gSdmaBurstKbOverride : 0ULL,
         gBootApplyUs,
         gKextHookHits,
         gFilteredSkips,
@@ -1352,19 +1390,19 @@ void NRedOptService::updateStatusNode(
         battCapNum->release();
     }
 
-    OSNumber* gfxQueueNum = OSNumber::withNumber(optGfxHacks ? kGfxShaderQueueDepth : 2ULL, 32);
+    OSNumber* gfxQueueNum = OSNumber::withNumber(optGfxHacks ? gShaderQueueDepthOverride : 2ULL, 32);
     if (gfxQueueNum != nullptr) {
         statusDict->setObject("GfxShaderQueueDepth", gfxQueueNum);
         gfxQueueNum->release();
     }
 
-    OSNumber* gfxTileNum = OSNumber::withNumber(optGfxHacks ? kGfxTileCacheMB : 0ULL, 32);
+    OSNumber* gfxTileNum = OSNumber::withNumber(optGfxHacks ? gTileCacheMbOverride : 0ULL, 32);
     if (gfxTileNum != nullptr) {
         statusDict->setObject("GfxTileCacheMB", gfxTileNum);
         gfxTileNum->release();
     }
 
-    OSNumber* gfxSdmaNum = OSNumber::withNumber(optGfxHacks ? kGfxSdmaBurstKB : 0ULL, 32);
+    OSNumber* gfxSdmaNum = OSNumber::withNumber(optGfxHacks ? gSdmaBurstKbOverride : 0ULL, 32);
     if (gfxSdmaNum != nullptr) {
         statusDict->setObject("GfxSdmaBurstKB", gfxSdmaNum);
         gfxSdmaNum->release();
