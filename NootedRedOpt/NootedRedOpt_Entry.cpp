@@ -6,6 +6,7 @@
 #include <Headers/plugin_start.hpp>
 #include <libkern/OSKextLib.h>
 #include <mach/mach_types.h>
+#include <stdint.h>
 
 extern "C" {
     kern_return_t NootedRedOpt_start(kmod_info_t* ki, void* d);
@@ -15,10 +16,10 @@ extern "C" {
     kmod_info_t kmod_info = {
         0,
         KMOD_INFO_VERSION,
-        -1,
+        static_cast<uint32_t>(-1),
         "com.shahinsharkar.NootedRedOpt",
         "1.0.0",
-        -1,
+        static_cast<uint32_t>(-1),
         0,
         0,
         0,
