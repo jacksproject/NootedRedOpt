@@ -1,7 +1,7 @@
 // NootedRedOpt.cpp
 // Standalone companion kext that applies 60Hz, 512MB UMA, display connection, and wake-state hints
-// for AMD Renoir / Green Sardine (0x15E7 / 0x1638) on macOS Tahoe, exposing both an IORegistry
-// status node (NRedOptStatus) and a read-only sysctl node (debug.nredopt).
+// for AMD Ryzen 7 7730U (Renoir / Green Sardine 0x15E7 / 0x1638) on macOS Tahoe, exposing both
+// an IORegistry status node (NRedOptStatus) and a read-only sysctl node (debug.nredopt).
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -13,6 +13,7 @@ OSDefineMetaClassAndStructors(NRedOptService, IOService)
 static constexpr UInt16 kRenoirGreenSardineId1 = 0x15E7;
 static constexpr UInt16 kRenoirGreenSardineId2 = 0x1638;
 static constexpr UInt32 kAmdVendorId           = 0x1002;
+static constexpr UInt64 kRyzenUmaBudgetMB      = 512ULL;
 static constexpr IOSelect kOptRefreshAttr      = 'refr';
 
 enum {
@@ -39,8 +40,15 @@ static UInt64 gWakeCount         = 0;
 static IORecursiveLock* gOptLock = nullptr;
 static NRedOptService* gService  = nullptr;
 
-static char gSysctlStatusBuf[320] = "version=1.0.0 active=0 device=0x0000 vram_mb=512 aperture_mb=0 conns=0 smooth60=0 sleepfix=1 powerhints=1 applies=0 wakes=0";
+static char gSysctlStatusBuf[360] = "version=1.0.0 active=0 arch=Renoir/GreenSardine device=0x0000 vram_mb=512 aperture_mb=0 conns=0 smooth60=0 sleepfix=1 powerhints=1 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
+
+static const char* amdAsicNameForDevice(UInt32 deviceId) {
+    if (deviceId == kRenoirGreenSardineId1 || deviceId == kRenoirGreenSardineId2) {
+        return "Renoir/GreenSardine";
+    }
+    return "AMD-GFX9";
+}
 
 static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
     char snapshot[sizeof(gSysctlStatusBuf)];
@@ -65,7 +73,7 @@ SYSCTL_PROC(
     0,
     nredOptSysctlHandler,
     "A",
-    "NootedRedOpt runtime status and telemetry"
+    "NootedRedOpt AMD Ryzen 7 7730U runtime status and telemetry"
 );
 
 static void registerNredOptSysctl() {
@@ -86,10 +94,12 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s active=%d device=0x%04x vram_mb=512 aperture_mb=%llu conns=%u smooth60=%d sleepfix=%d powerhints=%d applies=%llu wakes=%llu",
+        "version=%s active=%d arch=%s device=0x%04x vram_mb=%llu aperture_mb=%llu conns=%u smooth60=%d sleepfix=%d powerhints=%d applies=%llu wakes=%llu",
         xStringify(MODULE_VERSION),
         optAppliedTuning ? 1 : 0,
+        amdAsicNameForDevice(gMatchedDeviceId),
         static_cast<unsigned int>(gMatchedDeviceId),
+        kRyzenUmaBudgetMB,
         gDetectedAperture,
         static_cast<unsigned int>(gConnCount),
         optSmooth60Hz ? 1 : 0,
@@ -218,27 +228,39 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
         gDetectedAperture = apertureMB;
         gConnCount        = connCount;
 
+        OSString* asicStr = OSString::withCString(amdAsicNameForDevice(matchedDeviceId));
         if (!optNoPowerHints) {
             matchedPci->setProperty("NRedOpt,PCIePowerManaged", kOSBooleanTrue);
-            matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", 512ULL, 64);
+            matchedPci->setProperty("NRedOpt,PowerBudgetHintMB", kRyzenUmaBudgetMB, 64);
+            matchedPci->setProperty("NRedOpt,AmdDpmHint", kOSBooleanTrue);
+            matchedPci->setProperty("NRedOpt,AmdUmaLocked512MB", kOSBooleanTrue);
         }
         matchedPci->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
-        matchedPci->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
+        matchedPci->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
+        if (asicStr != nullptr) {
+            matchedPci->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+        }
 
         fb->setProperty("NRedOpt,60HzSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,InternalPanel60Hz", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
         fb->setProperty("NRedOpt,BacklightCurveSmooth", optSmooth60Hz ? kOSBooleanTrue : kOSBooleanFalse);
+        fb->setProperty("NRedOpt,AmdVcnDecSafeHint", kOSBooleanTrue);
         fb->setProperty("NRedOpt,ConnectionCount", static_cast<UInt64>(connCount), 64);
-        fb->setProperty("NRedOpt,VRAMBudgetMB", 512ULL, 64);
+        fb->setProperty("NRedOpt,VRAMBudgetMB", kRyzenUmaBudgetMB, 64);
         fb->setProperty("NRedOpt,DetectedApertureMB", apertureMB, 64);
+        if (asicStr != nullptr) {
+            fb->setProperty("NRedOpt,AmdAsicFamily", asicStr);
+            asicStr->release();
+        }
 
         if (optSmooth60Hz) {
             for (IOIndex idx = 0; idx < static_cast<IOIndex>(connCount); idx++) {
                 uintptr_t currentAttr = 0;
                 if (fb->getAttributeForConnection(idx, kOptRefreshAttr, &currentAttr) == kIOReturnSuccess) {
                     if (optVerboseLogs) {
-                        DBGLOG("NRedOpt", "iGPU 0x%04x FB %p conn %u attr 'refr'=0x%lx aperture=%lluMB",
-                               matchedDeviceId, fb, static_cast<unsigned int>(idx), currentAttr, apertureMB);
+                        DBGLOG("NRedOpt", "AMD %s (0x%04x) FB %p conn %u attr 'refr'=0x%lx aperture=%lluMB",
+                               amdAsicNameForDevice(matchedDeviceId), matchedDeviceId, fb,
+                               static_cast<unsigned int>(idx), currentAttr, apertureMB);
                     }
                 }
             }
@@ -263,7 +285,7 @@ void nredOptProcessKext(void*, KernelPatcher&, size_t, mach_vm_address_t, size_t
 }
 
 void NRedOptService::updateStatusNode(bool igpuMatched, UInt32 deviceId, UInt64 apertureMB, IOItemCount connections, UInt64 applyCount, UInt64 wakeCount) {
-    OSDictionary* statusDict = OSDictionary::withCapacity(12);
+    OSDictionary* statusDict = OSDictionary::withCapacity(13);
     if (statusDict == nullptr) {
         return;
     }
@@ -272,6 +294,12 @@ void NRedOptService::updateStatusNode(bool igpuMatched, UInt32 deviceId, UInt64 
     if (versionStr != nullptr) {
         statusDict->setObject("Version", versionStr);
         versionStr->release();
+    }
+
+    OSString* asicStr = OSString::withCString(amdAsicNameForDevice(deviceId));
+    if (asicStr != nullptr) {
+        statusDict->setObject("AmdAsicFamily", asicStr);
+        asicStr->release();
     }
 
     statusDict->setObject("Active", igpuMatched ? kOSBooleanTrue : kOSBooleanFalse);
@@ -286,7 +314,7 @@ void NRedOptService::updateStatusNode(bool igpuMatched, UInt32 deviceId, UInt64 
         devNum->release();
     }
 
-    OSNumber* vramNum = OSNumber::withNumber(512ULL, 64);
+    OSNumber* vramNum = OSNumber::withNumber(kRyzenUmaBudgetMB, 64);
     if (vramNum != nullptr) {
         statusDict->setObject("VRAMBudgetMB", vramNum);
         vramNum->release();
@@ -334,7 +362,7 @@ bool NRedOptService::init(OSDictionary* dictionary) {
     optNoSleepFix   = checkKernelArgument("-NRedOptNoSleepFix");
     optNoPowerHints = checkKernelArgument("-NRedOptNoPowerHints");
 
-    SYSLOG("NRedOpt", "Loaded NootedRedOpt (smooth60Hz=%d, verbose=%d, sleepFix=%d, powerHints=%d)",
+    SYSLOG("NRedOpt", "Loaded NootedRedOpt for AMD Ryzen 7 7730U (smooth60Hz=%d, verbose=%d, sleepFix=%d, powerHints=%d)",
            optSmooth60Hz ? 1 : 0, optVerboseLogs ? 1 : 0, optNoSleepFix ? 0 : 1, optNoPowerHints ? 0 : 1);
     return true;
 }
@@ -405,7 +433,7 @@ IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOServic
             IORecursiveLockUnlock(gOptLock);
         }
         if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "System wake detected; re-verifying iGPU and framebuffer properties");
+            DBGLOG("NRedOpt", "System wake detected; re-verifying AMD iGPU and framebuffer properties");
         }
         applyFramebufferAndIgpuHints(true);
     }
