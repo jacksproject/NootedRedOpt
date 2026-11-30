@@ -84,19 +84,66 @@ jobs:
 
       - name: Package NootedRedOpt.kext and generate SHA256
         run: |
-          KEXT_PATH="build/macosx/x86_64/release/NootedRedOpt.kext"
-          test -d "$KEXT_PATH"
+          BIN_PATH="build/macosx/x86_64/release/NootedRedOpt.kext"
+          test -e "$BIN_PATH"
+
+          STAGE_DIR="dist/stage"
+          BUNDLE_DIR="${STAGE_DIR}/NootedRedOpt.kext"
+          rm -rf "$STAGE_DIR"
+          mkdir -p "${BUNDLE_DIR}/Contents/MacOS"
+
+          if [ -f "$BIN_PATH" ]; then
+            cp "$BIN_PATH" "${BUNDLE_DIR}/Contents/MacOS/NootedRedOpt"
+          elif [ -d "$BIN_PATH/Contents/MacOS" ]; then
+            cp -R "$BIN_PATH/" "${BUNDLE_DIR}/"
+          else
+            echo "Unexpected kext artifact structure at $BIN_PATH" >&2
+            exit 1
+          fi
+
+          PLIST_SRC=$(find . -maxdepth 3 -name "Info.plist" ! -path "./dist/*" ! -path "./build/*" | head -n 1 || true)
+          if [ -n "$PLIST_SRC" ] && [ -f "$PLIST_SRC" ]; then
+            cp "$PLIST_SRC" "${BUNDLE_DIR}/Contents/Info.plist"
+          else
+            cat > "${BUNDLE_DIR}/Contents/Info.plist" <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleDevelopmentRegion</key>
+            <string>English</string>
+            <key>CFBundleExecutable</key>
+            <string>NootedRedOpt</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.shahinsharkar.NootedRedOpt</string>
+            <key>CFBundleInfoDictionaryVersion</key>
+            <string>6.0</string>
+            <key>CFBundleName</key>
+            <string>NootedRedOpt</string>
+            <key>CFBundlePackageType</key>
+            <string>KEXT</string>
+            <key>CFBundleShortVersionString</key>
+            <string>1.0.2</string>
+            <key>CFBundleVersion</key>
+            <string>1.0.2</string>
+            <key>OSBundleRequired</key>
+            <string>Root</string>
+          </dict>
+          </plist>
+          EOF
+          fi
+
           mkdir -p dist
           ZIP_NAME="NootedRedOpt-${{ steps.meta.outputs.tag }}-Release.zip"
-          ditto -c -k --sequesterRsrc --keepParent "$KEXT_PATH" "dist/${ZIP_NAME}"
-          shasum -a 256 "dist/${ZIP_NAME}" | tee "dist/${ZIP_NAME}.sha256"
+          ditto -c -k --sequesterRsrc --keepParent "${BUNDLE_DIR}" "dist/${ZIP_NAME}"
+          shasum -a 256 "dist/${ZIP_NAME}" \vert{} tee "dist/${ZIP_NAME}.sha256"
 
           {
             echo ""
             echo "### Checksum"
-            echo "\`\`\`text"
+            echo '```text'
             cat "dist/${ZIP_NAME}.sha256"
-            echo "\`\`\`"
+            echo '```'
           } >> release_notes.md
 
       - name: Upload workflow build artifact
