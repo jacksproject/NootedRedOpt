@@ -34,16 +34,9 @@ target("NootedRedOpt")
         end
         target:data_set("nredopt_configured", true)
 
-        local ldflags = target:get("ldflags")
-        if ldflags then
-            local filtered = {}
-            for _, flg in ipairs(ldflags) do
-                if flg ~= "-lz" and flg ~= "-Wl,-lz" then
-                    table.insert(filtered, flg)
-                end
-            end
-            target:set("ldflags", filtered)
-        end
+        -- Clear any implicit system links (such as 'z') injected by macosx platform rules
+        target:set("syslinks", {})
+        target:set("links", {})
 
         for _, p in ipairs({
             "Lilu/Headers/kern_api.hpp",
@@ -87,6 +80,7 @@ target("NootedRedOpt")
 
         if chosen_sdk then
             print("Using MacKernelSDK at: " .. chosen_sdk)
+            target:data_set("chosen_mksdk", chosen_sdk)
             local hdr_root = path.join(chosen_sdk, "Headers")
             target:add("sysincludedirs", hdr_root)
             if os.isdir(path.join(hdr_root, "Kernel")) then
@@ -94,32 +88,6 @@ target("NootedRedOpt")
             end
             if os.isdir(path.join(hdr_root, "IOKit")) then
                 target:add("sysincludedirs", path.join(hdr_root, "IOKit"))
-            end
-            local lib_x86 = path.join(chosen_sdk, "Library/x86_64")
-            if os.isdir(lib_x86) then
-                target:add("ldflags", "-L" .. lib_x86, { force = true })
-            end
-        end
-
-        -- Provide SDK usr/lib fallback search path so ld can resolve system stubs if -lz is passed
-        local sdk_candidates = {
-            "/Applications/Xcode_26.6.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
-            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX26.5.sdk",
-            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
-        }
-        try {
-            function ()
-                local out = os.iorun("xcrun --sdk macosx --show-sdk-path")
-                if out and #out:trim() > 0 then
-                    table.insert(sdk_candidates, 1, out:trim())
-                end
-            end
-        }
-        for _, sdkroot in ipairs(sdk_candidates) do
-            local usr_lib = path.join(sdkroot, "usr/lib")
-            if os.isdir(usr_lib) then
-                target:add("ldflags", "-L" .. usr_lib, { force = true })
-                break
             end
         end
 
@@ -177,15 +145,43 @@ target("NootedRedOpt")
         { modes = { "release" }, force = true }
     )
 
-    add_ldflags(
-        "-mkernel",
-        "-nostdlib",
-        "-Wl,-kext",
-        "-lkmod",
-        "-lkmodc++",
-        "-lcc_kext",
-        { force = true }
-    )
+    -- Custom kernel kext link step: invokes clang++ directly with -mkernel -nostdlib -Wl,-kext
+    -- so Xmake's macosx platform linker never injects user-space -lz.
+    on_link(function (target)
+        import("core.project.depend")
+        local targetfile = target:targetfile()
+        local objectfiles = target:objectfiles()
+
+        depend.on_changed(function ()
+            os.mkdir(path.directory(targetfile))
+            local argv = {
+                "--sdk", "macosx", "clang++",
+                "-arch", "x86_64",
+                "-mkernel",
+                "-nostdlib",
+                "-Wl,-kext"
+            }
+
+            local chosen_sdk = target:data("chosen_mksdk") or "MacKernelSDK"
+            local lib_x86 = path.join(chosen_sdk, "Library/x86_64")
+            if os.isdir(lib_x86) then
+                table.insert(argv, "-L" .. lib_x86)
+            end
+
+            for _, obj in ipairs(objectfiles) do
+                table.insert(argv, obj)
+            end
+
+            table.insert(argv, "-lkmod")
+            table.insert(argv, "-lkmodc++")
+            table.insert(argv, "-lcc_kext")
+            table.insert(argv, "-o")
+            table.insert(argv, targetfile)
+
+            print("Linking kernel kext: xcrun " .. table.concat(argv, " "))
+            os.vrunv("xcrun", argv)
+        end, { files = objectfiles })
+    end)
 
     local sources = {
         "NootedRedOpt/NootedRedOpt.cpp",
