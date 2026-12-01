@@ -5,12 +5,12 @@
 #include "NootedRedOpt.hpp"
 
 static const char* kNootedRedBundleIds[] = {
-    "me.chefkiss.NootedRed",
+    "org.ChefKiss.NootedRed",
     "com.chefkiss.NootedRed"
 };
 
 static KernelPatcher::KextInfo kextNootedRed{
-    "me.chefkiss.NootedRed",
+    "org.ChefKiss.NootedRed",
     kNootedRedBundleIds,
     arrsize(kNootedRedBundleIds),
     {},

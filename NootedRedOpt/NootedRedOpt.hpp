@@ -37,7 +37,7 @@
 #endif
 
 #ifndef MODULE_VERSION
-#define MODULE_VERSION 1.0.0
+#define MODULE_VERSION 1.0.2
 #endif
 
 #ifndef xStringify

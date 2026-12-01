@@ -102,7 +102,7 @@ static IOService* gCachedAccel        = nullptr;
 static IORecursiveLock* gOptLock      = nullptr;
 static NRedOptService* gService       = nullptr;
 
-static char gSysctlStatusBuf[760] = "version=1.0.0 profile=disabled mask=0x000 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 amoled=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
+static char gSysctlStatusBuf[760] = "version=1.0.2 profile=disabled mask=0x000 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 amoled=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static void syncServiceStatusNode();
@@ -934,67 +934,6 @@ static void populateAcceleratorNodeProperties(IOService* service, UInt32 devId, 
         service->removeProperty("NRedOpt,AmoledSaturationPct");
         service->removeProperty("NRedOpt,AmoledContrastPct");
     }
-}
-
-static UInt64 applyAmdAcceleratorHints(UInt64 apertureMB, bool forceReapply = false) {
-    if (gActiveFeatureMask == kFeatNone || !optGfxAccelHints) {
-        return 0;
-    }
-
-    if (gCachedAccel != nullptr) {
-        if (!optAppliedAccel || forceReapply) {
-            populateAcceleratorNodeProperties(gCachedAccel, gMatchedDeviceId, apertureMB);
-            optAppliedAccel = true;
-        }
-        return 1;
-    }
-
-    OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
-    if (accelMatch == nullptr) {
-        return 0;
-    }
-
-    OSIterator* iter = IOService::getMatchingServices(accelMatch);
-    accelMatch->release();
-    if (iter == nullptr) {
-        return 0;
-    }
-
-    UInt64 tunedAccelerators = 0;
-    IOService* service = nullptr;
-    while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-        UInt32 devId = 0;
-        UInt16 subVen = 0;
-        UInt16 subSys = 0;
-        IOPCIDevice* pci = findAmdRenoirParentPci(service, devId, subVen, subSys);
-        if (pci == nullptr) {
-            continue;
-        }
-        if (!passesBoardFilter(devId, subVen, subSys, false)) {
-            continue;
-        }
-
-        if (gCachedAccel == nullptr) {
-            service->retain();
-            gCachedAccel = service;
-        }
-
-        tunedAccelerators++;
-        populateAcceleratorNodeProperties(service, devId, apertureMB);
-        optAppliedAccel = true;
-
-        if (optVerboseLogs) {
-            DBGLOG("NRedOpt", "Applied IOAccelerator smoothness hints on %s (dev=0x%04x aperture=%lluMB amoled=%d)",
-                   service->getName(), devId, apertureMB, optAmoledColor ? 1 : 0);
-        }
-
-        if (optFastBoot) {
-            break;
-        }
-    }
-
-    iter->release();
-    return tunedAccelerators;
 }
 
 static void populatePciAndFramebufferProperties(IOPCIDevice* matchedPci, IOFramebuffer* fb, UInt32 matchedDeviceId, UInt16 subVendorId, UInt16 subSystemId, UInt64 apertureMB, IOItemCount connCount) {

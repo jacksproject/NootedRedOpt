@@ -18,7 +18,7 @@ extern "C" {
         KMOD_INFO_VERSION,
         static_cast<uint32_t>(-1),
         "com.shahinsharkar.NootedRedOpt",
-        "1.0.0",
+        "1.0.2",
         static_cast<int32_t>(-1),
         0,
         0,

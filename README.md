@@ -1,106 +1,115 @@
 # NootedRedOpt
 
-Standalone Lilu companion kext for **NootedRed** on **macOS Tahoe (`Darwin 25`)**, tailored for AMD Ryzen 7 7730U (`0x15E7` / `0x1638`, Renoir / Green Sardine GFX9) with a write-protected BIOS 512MB UMA VRAM budget.
+A small Lilu companion kext that runs next to [NootedRed](https://github.com/ChefKissInc/NootedRed) on macOS Tahoe
+(Darwin 25) for an AMD Ryzen 7 7730U laptop (PCI device IDs `0x15E7` / `0x1638`, Vega / GFX9 iGPU).
 
-## Build from Source
+## What it actually does
 
-1. Clone **Lilu** and **MacKernelSDK** into the repository root (or parent/build directory):
+NootedRedOpt is a **status and labelling tool**. When it is enabled it:
+
+1. Finds the AMD iGPU on the PCI bus and records its device ID, subsystem IDs and BAR aperture size.
+2. Parses the `nredopt=` boot argument and the live `debug.nredopt` sysctl into a feature mask.
+3. Writes `NRedOpt,*` properties onto the `IOPCIDevice`, `IOFramebuffer` and `IOAccelerator` nodes in the IORegistry, **only if** `-NRedOptApplyRegistryProps` is also in `boot-args`. Without that argument nothing is written.
+4. Exposes a status string (`sysctl debug.nredopt`) and an `NRedOptStatus` dictionary on `NRedOptService`.
+5. Counts when the NootedRed kext loads, only if `-NRedOptEnableKextHook` is set (it does not patch or route anything in it).
+6. Joins the power-management tree as a small two-state power driver (`NRedOptService`) whose only job is to count sleep and wake events.
+
+## What it does not do
+
+**It does not change performance, battery life, temperatures, boot time or rendering.**
+
+The `NRedOpt,*` properties are labels that this kext invents. Neither macOS, NootedRed nor Apple's AMD drivers read
+them, so setting them has no effect on the hardware. The code makes no register writes, no SMU or PCI configuration
+writes, and does not hook or patch NootedRed or any Apple driver.
+
+Feature names such as `thermal`, `boot`, `gfx` or `amoled` only decide which labels are written. For example, the
+thermal values (82 °C target, 92 °C throttle, 15 W) are stored as properties, but nothing enforces them.
+
+Real graphics acceleration on this GPU comes from NootedRed itself. Settings that do affect smoothness and power
+live in macOS and your EFI, not in this kext (see *What actually helps* below).
+
+## Why keep it
+
+It can be useful as a diagnostic: the IORegistry shows the detected GPU ID, aperture size and which feature mask was
+applied. If you only want a working system, you can leave the kext out of your EFI.
+
+## Build
+
+1. Clone Lilu and MacKernelSDK into the repository root:
    ```bash
    git clone --depth=1 https://github.com/acidanthera/Lilu.git
    git clone --depth=1 https://github.com/acidanthera/MacKernelSDK.git
    ```
-2. Configure and build with `xmake`:
+2. Build with xmake:
    ```bash
    rm -rf build .xmake
    xmake f -p macosx -a x86_64 -m release -y -c
    xmake -y
    ```
-3. Locate the packaged kext under `build/macosx/x86_64/release/NootedRedOpt.kext`.
+3. The kext is in `build/macosx/x86_64/release/NootedRedOpt.kext`.
 
-## OpenCore Installation
+## Install (OpenCore)
 
-1. Copy `NootedRedOpt.kext` into `EFI/OC/Kexts/`.
-2. Add `NootedRedOpt.kext` to `config.plist` under `Kernel -> Add` **after** `Lilu.kext` and `NootedRed.kext`.
-3. Set `MinKernel` to `25.0.0` (macOS Tahoe) if scoping to Darwin 25.
+1. Copy `NootedRedOpt.kext` to `EFI/OC/Kexts/`.
+2. Add it to `config.plist` under `Kernel -> Add`, **after** `Lilu.kext` and `NootedRed.kext`.
+3. Optionally set `MinKernel` to `25.0.0` to load it only on Tahoe.
 
-## IPS-to-AMOLED Tone & Vivid Color Hints (`amoled`)
+With no `nredopt=` argument the kext loads but stays idle (`mask=0x000`). Setting `nredopt=` alone changes the status string only; add `-NRedOptApplyRegistryProps` to actually write the labels.
 
-Because a physical IPS LCD panel on a Ryzen 7 7730U laptop has lower native contrast and softer color saturation than an AMOLED display, the `amoled` token (`0x100`, alias `oled` / `vivid`, or `-NRedOptAmoled`) publishes vivid saturation/contrast/gamma hints onto `IOFramebuffer` and `IOAccelerator` (and can be paired with a custom `.icc` display profile in **System Settings -> Displays** for full color-table calibration):
+## Usage
 
-* **Framebuffer (`IOFramebuffer`):** `NRedOpt,IpsAmoledToneEnabled`, `NRedOpt,AmoledVividColorBoost`, `NRedOpt,AmoledDeepBlackContrast`, `NRedOpt,AmoledGammaCurveTenths` (`23` / ~2.3 curve), `NRedOpt,AmoledSaturationPct` (`118%`), `NRedOpt,AmoledContrastPct` (`108%`), `NRedOpt,IpsPanelTypeHint` (`"IPS-to-AMOLED-Tone"`), and `NRedOpt,AmoledColorSpaceHint` (`"DisplayP3-Vivid-OLED"`).
-* **Accelerator (`IOAccelerator`):** `NRedOpt,IpsAmoledLutHint`, `NRedOpt,AmoledSaturationPct` (`118%`), and `NRedOpt,AmoledContrastPct` (`108%`).
-* **Live toggle & cleanup:** Enable with `sudo sysctl -w debug.nredopt="+amoled"` or remove with `sudo sysctl -w debug.nredopt="-amoled"` to strip all `amoled` keys cleanly.
-
-## Live `sysctl` Switching (`debug.nredopt`)
-
-`debug.nredopt` is readable and writable (`CTLFLAG_RW`) so you can switch tokens or profiles live without rebooting. Removing a token with `-token` or writing `"off"` automatically removes that token's `NRedOpt,*` properties from `IOPCIDevice`, `IOFramebuffer`, and `IOAccelerator` in IORegistry:
+Enable features with a comma-separated list in `boot-args`, or change them at runtime:
 
 ```bash
-# Enable IPS-to-AMOLED tone hints live
-sudo sysctl -w debug.nredopt="+amoled"
-
-# Remove AMOLED tone hints live
-sudo sysctl -w debug.nredopt="-amoled"
-
-# Replace active mask with smooth + gfx + boot + amoled
-sudo sysctl -w debug.nredopt="smooth,gfx,boot,amoled"
-
-# Disable all tuning live (clears all NRedOpt,* properties)
-sudo sysctl -w debug.nredopt="off"
+sudo sysctl -w debug.nredopt="smooth,gfx"
+sudo sysctl -w debug.nredopt="off"      # remove all NRedOpt,* properties
 ```
 
-## Opt-In Dynamic Boot Argument (`nredopt=...`)
-
-By default, **all patches remain disabled (`mask=0x000`, `enabled=0`)** until you explicitly enable one or more tokens in `boot-args` or write to `debug.nredopt`. Combine any comma-separated tokens in a single `nredopt=` argument:
-
-* **No `nredopt=` flag (Default)** — Everything stays disabled (`profile=disabled`, `mask=0x000`, `enabled=0`). `NRedOptService` still loads so you can inspect `sysctl debug.nredopt` and `NRedOptStatus`.
-* **`nredopt=amoled`** — Enables **only** IPS-to-AMOLED vivid color/contrast/gamma hints (`0x100`).
-* **`nredopt=smooth,amoled`** — Enables 60Hz smoothness + IPS-to-AMOLED tone hints (`0x101`).
-* **`nredopt=balanced`** — Enables `smooth,gfx,sleep,thermal,boot` (`0x0d5`).
-* **`nredopt=max`** — Enables all tuning features (`smooth,metal,gfx,power,sleep,thermal,boot,amoled` -> `0x1df`).
-* **`nredopt=max,verbose`** — Enables all tuning features plus verbose kernel logging (`0x1ff`).
-* **`nredopt=0x105` (Hex Bitmask)** — Combine bits directly: `0x001` = `smooth`, `0x002` = `metal`, `0x004` = `gfx`, `0x008` = `power`, `0x010` = `sleep`, `0x020` = `verbose`, `0x040` = `thermal`, `0x080` = `boot`, `0x100` = `amoled`.
-
-### Supported Tokens for `nredopt=` and `debug.nredopt`
-
-| Token | Bit Mask | Effect & Cleanup Scope |
+| Token | Mask | Labels written |
 | :--- | :--- | :--- |
-| `smooth` (`60hz`) | `0x001` | 60Hz framebuffer refresh inspection, cursor overlay safe flag, internal panel 60Hz, smooth backlight curve (`IOFramebuffer` & `IOAccelerator` VSync key) |
-| `metal` (`metalsafe`) | `0x002` | Metal command-buffer batch guard and VCN decode safe hint (`IOFramebuffer` & `IOAccelerator` batch guard key) |
-| `gfx` (`accel`) | `0x004` | Extended `IOAccelerator` / Metal / WindowServer acceleration (`IOSurfaceTextureRecycle`, `MetalAsyncComputeQueues=2`, `CoreAnimationLayerBatchHint`, `AmdGfx9WavefrontPacking`, `AmdZeroCopyDisplayBlit`, `AmdRingBufferPreallocKB=2048`, `QueueDepth=2`, `PurgeThreshold=384MB`), framebuffer triple-buffer/linear-blit/layer-cap hints, and PCIe prefetch/BAR coalesce/SDMA/GTT hints (`IOPCIDevice`, `IOFramebuffer`, `IOAccelerator`) |
-| `power` (`dpm`, `uma`) | `0x008` | AMD PCIe power management, DPM, GFX9 clock cap, C-state safe, and 512MB UMA hints (`IOPCIDevice`) |
-| `sleep` (`wake`) | `0x010` | Re-apply active properties on system wake (`setPowerState`) |
-| `verbose` (`debug`) | `0x020` | Verbose `DBGLOG` diagnostics |
-| `thermal` (`cool`, `heat`) | `0x040` | AMD SMU thermal envelope (`Tctl` target `82°C`, throttle `92°C`, STAPM `15W`), idle GFX clock gating, PSR display idle power save, and `IOAccelerator` thermal pace clamp (`IOPCIDevice`, `IOFramebuffer`, `IOAccelerator`) |
-| `boot` (`fast`, `fastboot`) | `0x080` | Single-pass fast boot initialization, cached `IOPCIDevice`/`IOFramebuffer`/`IOAccelerator` registry handles (O(1) re-apply without repeated registry scans), early PSP handshake & deferred probe skip hints (`IOPCIDevice`, `IOFramebuffer`, `IOAccelerator`) |
-| `amoled` (`oled`, `vivid`) | `0x100` | IPS-to-AMOLED vivid saturation (`118%`), contrast (`108%`), gamma curve (`2.3`), deep-black contrast hints, and DisplayP3-Vivid-OLED panel hints (`IOFramebuffer` & `IOAccelerator`) |
-| `balanced` | `0x0d5` | Shorthand for `smooth,gfx,sleep,thermal,boot` |
-| `max` (`all`) | `0x1df` | Shorthand for `smooth,metal,gfx,power,sleep,thermal,boot,amoled` |
-| `off` (`none`, `0`) | `0x000` | Force all features disabled and strip all `NRedOpt,*` registry properties |
+| `smooth` (`60hz`) | `0x001` | 60 Hz / cursor / backlight-curve labels on `IOFramebuffer` |
+| `metal` (`metalsafe`) | `0x002` | Metal batch-guard labels |
+| `gfx` (`accel`) | `0x004` | Acceleration, surface and queue labels |
+| `power` (`dpm`, `uma`) | `0x008` | Power-management and UMA labels on `IOPCIDevice` |
+| `sleep` (`wake`) | `0x010` | Re-writes the labels after system wake |
+| `verbose` (`debug`) | `0x020` | Extra kernel log output |
+| `thermal` | `0x040` | Thermal target labels |
+| `boot` (`fast`) | `0x080` | Cached registry lookups, boot labels |
+| `amoled` (`oled`, `vivid`) | `0x100` | Colour and contrast labels |
+| `battery` (`eco`) | | Battery labels |
+| `gfxhacks` (`hacks`) | | Compositor labels |
+| `balanced` | `0x0d5` | `smooth,gfx,sleep,thermal,boot,battery` |
+| `max` (`all`) | `0x1df` | All feature tokens |
+| `off` (`none`, `0`) | `0x000` | Remove all labels |
 
-## Inspecting Status (`sysctl` & IORegistry)
+A raw hex mask such as `nredopt=0x105` is also accepted.
 
-### Read/Write `sysctl` Node (`debug.nredopt`)
+Other arguments: `-NRedOptOff` (do not start), `-NRedOptVerbose`, `-NRedOptSubVendor=0x1043` and
+`-NRedOptSubSystem=0x....` (apply only on a matching board).
 
-Query the live single-line status string directly in Terminal (includes `amoled=`):
-
-```bash
-sysctl debug.nredopt
-```
-
-### IORegistry Service Node (`NRedOptStatus`)
-
-Inspect the structured `NRedOptStatus` dictionary on `NRedOptService`:
+## Inspect
 
 ```bash
-ioreg -r -c NRedOptService -l
+sysctl debug.nredopt                 # one-line status
+ioreg -r -c NRedOptService -l        # status dictionary
+ioreg -l | grep NRedOpt              # all labels
 ```
 
-## Optional Board Filter & Legacy Flags
+## What actually helps
 
-* `-NRedOptSubVendor=0x1043` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Vendor ID matches (e.g. `0x1043` for ASUS).
-* `-NRedOptSubSystem=0x1582` — Only apply enabled tokens if the AMD iGPU PCI Subsystem Device ID matches.
-* `-NRedOptSmooth` / `-NRedOptMetalSafe` / `-NRedOptGfxAccel` / `-NRedOptPowerHints` / `-NRedOptSleepFix` / `-NRedOptThermal` / `-NRedOptFastBoot` / `-NRedOptAmoled` / `-NRedOptVerbose` — Standalone opt-in equivalents if you prefer individual flags.
+- **System Settings → Accessibility → Display:** Reduce transparency and Reduce motion.
+- A static wallpaper, and the default display resolution.
+- Battery and sleep settings that suit a Hackintosh:
+  ```bash
+  sudo pmset -a hibernatemode 0 autopoweroff 0 standby 0
+  ```
+- Keeping NootedRed up to date, and watching for Tahoe support notes from its maintainers.
+- A larger iGPU memory carve-out in the BIOS where the firmware allows it.
+
+## Status
+
+Experimental. This kext has not been shown to improve anything. If it ever causes boot problems, remove it from
+`config.plist` or boot with `-NRedOptOff`.
 
 ## License
 
