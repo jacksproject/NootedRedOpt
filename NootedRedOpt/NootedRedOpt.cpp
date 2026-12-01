@@ -1250,10 +1250,6 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         IORecursiveLockLock(gOptLock);
     }
 
-    if (allowRegistryProps && gActiveFeatureMask != kFeatNone) {
-        clearDisabledFeaturePropertiesLocked();
-    }
-
     if (matchedPci != nullptr) {
         gMatchedDeviceId = devId;
         gMatchedSubVendor = subVen;
@@ -1332,12 +1328,8 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
         IORecursiveLockUnlock(gOptLock);
     }
 
-    if (!skipScan) {
-        if (gActiveFeatureMask != kFeatNone) {
-        if (gActiveFeatureMask != kFeatNone) {
+    if (!skipScan && gActiveFeatureMask != kFeatNone) {
         scheduleAsyncRegistrySync(false);
-    }
-    }
     }
 }
 
