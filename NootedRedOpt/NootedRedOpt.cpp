@@ -713,7 +713,7 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         }
         gApplyCount++;
         syncServiceStatusNode();
-        if (gActiveFeatureMask != kFeatNone) {
+        if (checkKernelArgument("-NRedOptApplyRegistryProps") && gActiveFeatureMask != kFeatNone) {
             scheduleAsyncRegistrySync(true);
         }
         return;
@@ -725,7 +725,7 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         gGfxHackProfileHits++;
     }
     syncServiceStatusNode();
-    if (gActiveFeatureMask != kFeatNone) {
+    if (checkKernelArgument("-NRedOptApplyRegistryProps") && gActiveFeatureMask != kFeatNone) {
         scheduleAsyncRegistrySync(true);
     }
 }
