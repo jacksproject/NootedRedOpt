@@ -3,7 +3,7 @@
 // debug.nredopt sysctl control, IPS-to-AMOLED vivid color/contrast/gamma hints,
 // fast single-pass boot initialization, extended graphics acceleration patches,
 // thermal management hints, and automatic IORegistry property cleanup when tokens
-// are removed for AMD Ryzen 7 7730U (0x15E7 / 0x1638) on macOS Tahoe (Darwin 25).
+// are removed for AMD Ryzen 7 7730U (Barcelo 0x15E7 / Cezanne 0x1638) on macOS Tahoe (Darwin 25).
 // Copyright (c) 2026 Shahin Sharkar
 
 #include "NootedRedOpt.hpp"
@@ -12,8 +12,8 @@
 
 OSDefineMetaClassAndStructors(NRedOptService, IOService)
 
-static constexpr UInt16 kRenoirGreenSardineId1 = 0x15E7;
-static constexpr UInt16 kRenoirGreenSardineId2 = 0x1638;
+static constexpr UInt16 kBarceloDeviceId = 0x15E7;
+static constexpr UInt16 kCezanneDeviceId = 0x1638;
 static constexpr UInt32 kAmdVendorId           = 0x1002;
 static constexpr UInt64 kRyzenUmaBudgetMB      = 512ULL;
 static constexpr UInt64 kThermalTargetTctlC    = 82ULL;
@@ -44,7 +44,8 @@ enum NRedOptFeatureMask : UInt32 {
     kFeatAmoledColor   = (1U << 8),
     kFeatBatterySave   = (1U << 9),
     kFeatGfxHacks      = (1U << 10),
-    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatAmoledColor | kFeatBatterySave | kFeatGfxHacks
+    kFeatAllFeatures   = kFeatSmooth60Hz | kFeatMetalSafe | kFeatGfxAccelHints | kFeatPowerHints | kFeatSleepFix | kFeatThermalMgmt | kFeatFastBoot | kFeatAmoledColor | kFeatBatterySave | kFeatGfxHacks,
+    kFeatValidBits     = kFeatAllFeatures | kFeatVerboseLogs
 };
 
 enum {
@@ -95,19 +96,19 @@ static UInt64 gBatterySaveHits   = 0;
 static UInt64 gPowerStateChanges = 0;
 static UInt64 gGfxHackProfileHits = 0;
 
-static IOPCIDevice* gCachedPci        = nullptr;
-static IOFramebuffer* gCachedFb       = nullptr;
-static IOService* gCachedAccel        = nullptr;
+static IONotifier* gFbNotifier        = nullptr;
+static IONotifier* gAccelNotifier     = nullptr;
+static bool gPowerSeenOff             = false;
 
 static IORecursiveLock* gOptLock      = nullptr;
 static NRedOptService* gService       = nullptr;
 
-static char gSysctlStatusBuf[760] = "version=1.0.2 profile=disabled mask=0x000 enabled=0 active=0 arch=Renoir/GreenSardine device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 amoled=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
+static char gSysctlStatusBuf[760] = "version=1.0.3 profile=disabled mask=0x000 enabled=0 active=0 arch=unknown device=0x0000 subsys=0x0000:0x0000 filter_sub=none vram_mb=512 aperture_mb=0 conns=0 accel_nodes=0 thermal=0 fastboot=0 amoled=0 apply_us=0 hooks=0 skipped=0 applies=0 wakes=0";
 static bool gSysctlRegistered     = false;
 
 static void syncServiceStatusNode();
-static void scheduleAsyncRegistrySync(bool forceReapply);
-static void applyFramebufferAndIgpuHints(bool forceReapply);
+static void scheduleAsyncRegistrySync();
+static void applyFramebufferAndIgpuHints();
 
 static inline UInt64 getCurrentTimeMicros() {
     uint64_t abstime = mach_absolute_time();
@@ -117,10 +118,14 @@ static inline UInt64 getCurrentTimeMicros() {
 }
 
 static const char* amdAsicNameForDevice(UInt32 deviceId) {
-    if (deviceId == kRenoirGreenSardineId1 || deviceId == kRenoirGreenSardineId2) {
-        return "Renoir/GreenSardine";
+    switch (deviceId) {
+        case kBarceloDeviceId:
+            return "Barcelo";
+        case kCezanneDeviceId:
+            return "Cezanne/GreenSardine";
+        default:
+            return "AMD-GFX9";
     }
-    return "AMD-GFX9";
 }
 
 static bool asciiEqualCaseInsensitive(const char* a, const char* b) {
@@ -184,52 +189,35 @@ static bool parseHexUInt32(const char* s, UInt32& outVal) {
     return true;
 }
 
-static UInt64 parseBootArgUInt64OrDefault(const char* prefix, UInt64 defaultVal, UInt64 minVal, UInt64 maxVal) {
-    char argBuf[64];
-    if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
+static bool readBootArgU32(const char* name, UInt32& outVal) {
+    UInt32 v = 0;
+    if (!PE_parse_boot_argn(name, &v, sizeof(v))) {
+        return false;
+    }
+    outVal = v;
+    return true;
+}
+
+static UInt64 parseBootArgUInt64OrDefault(const char* name, UInt64 defaultVal, UInt64 minVal, UInt64 maxVal) {
+    UInt32 v = 0;
+    if (!readBootArgU32(name, v)) {
         return defaultVal;
     }
-    const char* s = argBuf;
-    if (s[0] == '=') {
-        s++;
-    }
-    if (*s == '\0') {
-        return defaultVal;
-    }
-    UInt64 acc = 0;
-    bool anyDigit = false;
-    while (*s != '\0') {
-        char c = *s++;
-        if (c < '0' || c > '9') {
-            return defaultVal;
-        }
-        anyDigit = true;
-        acc = (acc * 10ULL) + static_cast<UInt64>(c - '0');
-    }
-    if (!anyDigit) {
-        return defaultVal;
-    }
-    if (acc < minVal) return minVal;
-    if (acc > maxVal) return maxVal;
-    return acc;
+    if (v < minVal) return minVal;
+    if (v > maxVal) return maxVal;
+    return v;
 }
 
 static UInt64 gShaderQueueDepthOverride = kGfxShaderQueueDepth;
 static UInt64 gTileCacheMbOverride    = kGfxTileCacheMB;
 static UInt64 gSdmaBurstKbOverride    = kGfxSdmaBurstKB;
 
-static bool parseBootArgHex16(const char* prefix, UInt16& outVal) {
-    char argBuf[64];
-    if (!PE_parse_boot_argn(prefix, argBuf, sizeof(argBuf))) {
+static bool parseBootArgHex16(const char* name, UInt16& outVal) {
+    UInt32 v = 0;
+    if (!readBootArgU32(name, v) || v > 0xFFFFU) {
         return false;
     }
-
-    UInt32 parsed = 0;
-    if (!parseHexUInt32(argBuf, parsed) || parsed > 0xFFFFU) {
-        return false;
-    }
-
-    outVal = static_cast<UInt16>(parsed & 0xFFFFU);
+    outVal = static_cast<UInt16>(v);
     return true;
 }
 
@@ -286,7 +274,9 @@ static void applySingleToken(const char* token, UInt32& mask) {
     } else {
         UInt32 hexVal = 0;
         if (parseHexUInt32(token, hexVal)) {
-            mask |= hexVal;
+            mask |= (hexVal & kFeatValidBits);
+        } else {
+            SYSLOG("NRedOpt", "Ignoring unknown token '%s'", token);
         }
     }
 }
@@ -326,14 +316,14 @@ static void applyTokenExpressionLocked(const char* expr, bool additive) {
     }
 }
 
-static IOPCIDevice* findAmdRenoirParentPci(IORegistryEntry* leaf, UInt32& outDeviceId, UInt16& outSubVendor, UInt16& outSubSystem) {
+static IOPCIDevice* findAmdIgpuParentPci(IORegistryEntry* leaf, UInt32& outDeviceId, UInt16& outSubVendor, UInt16& outSubSystem) {
     IORegistryEntry* entry = leaf ? leaf->getParentEntry(gIOServicePlane) : nullptr;
     while (entry != nullptr) {
         IOPCIDevice* pci = OSDynamicCast(IOPCIDevice, entry);
         if (pci != nullptr) {
             UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
             UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
-            if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
+            if (vendor == kAmdVendorId && (device == kBarceloDeviceId || device == kCezanneDeviceId)) {
                 outDeviceId  = device;
                 outSubVendor = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
                 outSubSystem = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
@@ -369,21 +359,6 @@ static bool passesBoardFilter(UInt32 deviceId, UInt16 subVendorId, UInt16 subSys
     }
 
     return true;
-}
-
-static void releaseCachedRegistryRefsLocked() {
-    if (gCachedPci != nullptr) {
-        gCachedPci->release();
-        gCachedPci = nullptr;
-    }
-    if (gCachedFb != nullptr) {
-        gCachedFb->release();
-        gCachedFb = nullptr;
-    }
-    if (gCachedAccel != nullptr) {
-        gCachedAccel->release();
-        gCachedAccel = nullptr;
-    }
 }
 
 static void clearPciProperties(IOPCIDevice* pci, bool clearAll) {
@@ -533,6 +508,8 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
         accel->removeProperty("NRedOpt,VRAMBudgetMB");
         accel->removeProperty("NRedOpt,DetectedApertureMB");
         accel->removeProperty("NRedOpt,AmdAsicFamily");
+        // Gfx labels are the only ones written when the feature is off elsewhere,
+        // so turning gfx off also drops the per-feature labels on the accelerator.
         accel->removeProperty("NRedOpt,VSyncFramePacing60Hz");
         accel->removeProperty("NRedOpt,AmdMetalBatchGuard");
         accel->removeProperty("NRedOpt,AmdThermalPaceClamp");
@@ -547,57 +524,51 @@ static void clearAcceleratorProperties(IOService* accel, bool clearAll) {
 static void clearDisabledFeaturePropertiesLocked() {
     bool clearAll = (gActiveFeatureMask == kFeatNone);
 
-    if (gCachedPci != nullptr || gCachedFb != nullptr) {
-        clearPciProperties(gCachedPci, clearAll);
-        clearFramebufferProperties(gCachedFb, clearAll);
-    } else {
-        OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
-        if (fbMatch != nullptr) {
-            OSIterator* iter = IOService::getMatchingServices(fbMatch);
-            fbMatch->release();
-            if (iter != nullptr) {
-                IOService* service = nullptr;
-                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-                    IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, service);
-                    if (fb == nullptr) {
-                        continue;
-                    }
-                    UInt32 devId = 0;
-                    UInt16 subVen = 0;
-                    UInt16 subSys = 0;
-                    IOPCIDevice* pci = findAmdRenoirParentPci(fb, devId, subVen, subSys);
-                    if (pci == nullptr) {
-                        continue;
-                    }
-                    clearPciProperties(pci, clearAll);
-                    clearFramebufferProperties(fb, clearAll);
+    OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
+    if (fbMatch != nullptr) {
+        OSIterator* iter = IOService::getMatchingServices(fbMatch);
+        fbMatch->release();
+        if (iter != nullptr) {
+            OSObject* obj = nullptr;
+            while ((obj = iter->getNextObject()) != nullptr) {
+                IOFramebuffer* fb = OSDynamicCast(IOFramebuffer, obj);
+                if (fb == nullptr) {
+                    continue;
                 }
-                iter->release();
+                UInt32 devId = 0;
+                UInt16 subVen = 0;
+                UInt16 subSys = 0;
+                IOPCIDevice* pci = findAmdIgpuParentPci(fb, devId, subVen, subSys);
+                if (pci == nullptr) {
+                    continue;
+                }
+                clearPciProperties(pci, clearAll);
+                clearFramebufferProperties(fb, clearAll);
             }
+            iter->release();
         }
     }
 
-    if (gCachedAccel != nullptr) {
-        clearAcceleratorProperties(gCachedAccel, clearAll);
-    } else {
-        OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
-        if (accelMatch != nullptr) {
-            OSIterator* iter = IOService::getMatchingServices(accelMatch);
-            accelMatch->release();
-            if (iter != nullptr) {
-                IOService* service = nullptr;
-                while ((service = OSDynamicCast(IOService, iter->getNextObject())) != nullptr) {
-                    UInt32 devId = 0;
-                    UInt16 subVen = 0;
-                    UInt16 subSys = 0;
-                    IOPCIDevice* pci = findAmdRenoirParentPci(service, devId, subVen, subSys);
-                    if (pci == nullptr) {
-                        continue;
-                    }
-                    clearAcceleratorProperties(service, clearAll);
+    OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
+    if (accelMatch != nullptr) {
+        OSIterator* iter = IOService::getMatchingServices(accelMatch);
+        accelMatch->release();
+        if (iter != nullptr) {
+            OSObject* obj = nullptr;
+            while ((obj = iter->getNextObject()) != nullptr) {
+                IOService* service = OSDynamicCast(IOService, obj);
+                if (service == nullptr) {
+                    continue;
                 }
-                iter->release();
+                UInt32 devId = 0;
+                UInt16 subVen = 0;
+                UInt16 subSys = 0;
+                if (findAmdIgpuParentPci(service, devId, subVen, subSys) == nullptr) {
+                    continue;
+                }
+                clearAcceleratorProperties(service, clearAll);
             }
+            iter->release();
         }
     }
 
@@ -656,8 +627,13 @@ static void resolveDynamicBootArgs() {
     if (checkKernelArgument("-NRedOptGfxHacks") || checkKernelArgument("-NRedOptCompositor")) {
         extraMask |= kFeatGfxHacks;
     }
-    if (checkKernelArgument("-NRedOptVerbose") || checkKernelArgument("nredopt_verbose=1")) {
+    if (checkKernelArgument("-NRedOptVerbose")) {
         extraMask |= kFeatVerboseLogs;
+    }
+
+    UInt32 rawMask = 0;
+    if (readBootArgU32("nredopt_mask", rawMask)) {
+        extraMask |= (rawMask & kFeatValidBits);
     }
 
     if (extraMask != kFeatNone) {
@@ -668,12 +644,12 @@ static void resolveDynamicBootArgs() {
         syncFlagsFromMask(kFeatNone, "off");
     }
 
-    gShaderQueueDepthOverride = parseBootArgUInt64OrDefault("-NRedOptShaderQueue", kGfxShaderQueueDepth, 1ULL, 16ULL);
-    gTileCacheMbOverride    = parseBootArgUInt64OrDefault("-NRedOptTileCacheMB", kGfxTileCacheMB, 32ULL, 1024ULL);
-    gSdmaBurstKbOverride    = parseBootArgUInt64OrDefault("-NRedOptSdmaBurstKB", kGfxSdmaBurstKB, 256ULL, 32768ULL);
+    gShaderQueueDepthOverride = parseBootArgUInt64OrDefault("nredopt_queue", kGfxShaderQueueDepth, 1ULL, 16ULL);
+    gTileCacheMbOverride    = parseBootArgUInt64OrDefault("nredopt_tilemb", kGfxTileCacheMB, 32ULL, 1024ULL);
+    gSdmaBurstKbOverride    = parseBootArgUInt64OrDefault("nredopt_sdmakb", kGfxSdmaBurstKB, 256ULL, 32768ULL);
 
-    optFilterSubVendor = parseBootArgHex16("-NRedOptSubVendor", optTargetSubVendor);
-    optFilterSubSystem = parseBootArgHex16("-NRedOptSubSystem", optTargetSubSystem);
+    optFilterSubVendor = parseBootArgHex16("nredopt_subvendor", optTargetSubVendor);
+    optFilterSubSystem = parseBootArgHex16("nredopt_subsys", optTargetSubSystem);
 }
 
 static void applyLiveSysctlInputLocked(const char* rawInput) {
@@ -713,8 +689,8 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         }
         gApplyCount++;
         syncServiceStatusNode();
-        if (checkKernelArgument("-NRedOptApplyRegistryProps") && gActiveFeatureMask != kFeatNone) {
-            scheduleAsyncRegistrySync(true);
+        if (checkKernelArgument("-NRedOptApplyRegistryProps")) {
+            scheduleAsyncRegistrySync();
         }
         return;
     }
@@ -725,43 +701,35 @@ static void applyLiveSysctlInputLocked(const char* rawInput) {
         gGfxHackProfileHits++;
     }
     syncServiceStatusNode();
-    if (checkKernelArgument("-NRedOptApplyRegistryProps") && gActiveFeatureMask != kFeatNone) {
-        scheduleAsyncRegistrySync(true);
+    if (checkKernelArgument("-NRedOptApplyRegistryProps")) {
+        scheduleAsyncRegistrySync();
     }
 }
-static int nredOptSysctlHandler(struct sysctl_oid* oidp, void* arg1, int arg2, struct sysctl_req* req) {
-    char snapshot[sizeof(gSysctlStatusBuf)];
+static int nredOptSysctlHandler(struct sysctl_oid* oidp, void*, int, struct sysctl_req* req) {
+    char buf[sizeof(gSysctlStatusBuf)];
 
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
-    strlcpy(snapshot, gSysctlStatusBuf, sizeof(snapshot));
+    strlcpy(buf, gSysctlStatusBuf, sizeof(buf));
     if (gOptLock != nullptr) {
         IORecursiveLockUnlock(gOptLock);
     }
 
-    int err = sysctl_handle_string(oidp, snapshot, sizeof(snapshot), req);
-    if (err != 0) {
+    // On a read this copies the status out; on a write it copies the new string into buf.
+    int err = sysctl_handle_string(oidp, buf, sizeof(buf), req);
+    if (err != 0 || req == nullptr || req->newptr == USER_ADDR_NULL) {
         return err;
     }
 
-    if (req != nullptr && req->newptr != USER_ADDR_NULL && req->newlen > 0) {
-        char inputBuf[96];
-        size_t copyLen = req->newlen < sizeof(inputBuf) - 1 ? req->newlen : sizeof(inputBuf) - 1;
-        err = copyin(req->newptr, inputBuf, copyLen);
-        if (err == 0) {
-            inputBuf[copyLen] = '\0';
-            if (gOptLock != nullptr) {
-                IORecursiveLockLock(gOptLock);
-            }
-            applyLiveSysctlInputLocked(inputBuf);
-            if (gOptLock != nullptr) {
-                IORecursiveLockUnlock(gOptLock);
-            }
-        }
+    if (gOptLock != nullptr) {
+        IORecursiveLockLock(gOptLock);
     }
-
-    return err;
+    applyLiveSysctlInputLocked(buf);
+    if (gOptLock != nullptr) {
+        IORecursiveLockUnlock(gOptLock);
+    }
+    return 0;
 }
 
 SYSCTL_PROC(
@@ -812,7 +780,7 @@ static void refreshSysctlSnapshot() {
     snprintf(
         gSysctlStatusBuf,
         sizeof(gSysctlStatusBuf),
-        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=512 aperture_mb=%llu conns=%llu accel_nodes=%llu thermal=%d fastboot=%d amoled=%d battery=%d batt_mw=%llu gfx_hacks=%d tile_mb=%llu sdma_kb=%llu apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu pwr_events=%llu hack_hits=%llu",
+        "version=%s profile=%s mask=0x%03x enabled=%d active=%d arch=%s device=0x%04x subsys=0x%04x:0x%04x filter_sub=%s vram_mb=%llu aperture_mb=%llu conns=%llu accel_nodes=%llu thermal=%d fastboot=%d amoled=%d battery=%d batt_mw=%llu gfx_hacks=%d tile_mb=%llu sdma_kb=%llu apply_us=%llu hooks=%llu skipped=%llu applies=%llu wakes=%llu pwr_events=%llu hack_hits=%llu",
         xStringify(MODULE_VERSION),
         gActiveProfileName,
         static_cast<unsigned int>(gActiveFeatureMask),
@@ -1060,8 +1028,7 @@ static void syncServiceStatusNode() {
     }
 }
 
-static void applyRegistryHintsWorker(void* arg, wait_result_t) {
-    bool forceReapply = (arg != nullptr);
+static void applyRegistryHintsWorker(void*, wait_result_t) {
     bool allowRegistryProps = checkKernelArgument("-NRedOptApplyRegistryProps");
 
     if (gOptLock != nullptr) {
@@ -1079,20 +1046,13 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         if (gOptLock != nullptr) {
             IORecursiveLockUnlock(gOptLock);
         }
+        thread_terminate(current_thread());
         return;
     }
 
     UInt64 startUs = getCurrentTimeMicros();
-    UInt32 snapMask = gActiveFeatureMask;
-    bool snapSmooth = optSmooth60Hz;
-    bool snapMetal = optMetalSafe;
     bool snapGfxAccel = optGfxAccelHints;
-    bool snapPower = optPowerHints;
-    bool snapThermal = optThermalMgmt;
     bool snapFastBoot = optFastBoot;
-    bool snapAmoled = optAmoledColor;
-    bool snapBattery = optBatterySave;
-    bool snapGfxHacks = optGfxHacks;
     bool snapVerbose = optVerboseLogs;
     bool snapFilterVen = optFilterSubVendor;
     UInt16 snapTargetVen = optTargetSubVendor;
@@ -1129,7 +1089,7 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
                 UInt32 curDev = 0;
                 UInt16 curVen = 0;
                 UInt16 curSys = 0;
-                IOPCIDevice* pci = findAmdRenoirParentPci(fb, curDev, curVen, curSys);
+                IOPCIDevice* pci = findAmdIgpuParentPci(fb, curDev, curVen, curSys);
                 if (pci == nullptr) {
                     continue;
                 }
@@ -1183,7 +1143,7 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
                     }
                     UInt32 vendor = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigVendorID);
                     UInt32 device = WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigDeviceID);
-                    if (vendor == kAmdVendorId && (device == kRenoirGreenSardineId1 || device == kRenoirGreenSardineId2)) {
+                    if (vendor == kAmdVendorId && (device == kBarceloDeviceId || device == kCezanneDeviceId)) {
                         UInt16 curVen = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemVendorID));
                         UInt16 curSys = static_cast<UInt16>(WIOKit::readPCIConfigValue(pci, WIOKit::kIOPCIConfigSubSystemID));
                         if (snapFilterVen && curVen != snapTargetVen) {
@@ -1205,7 +1165,7 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         }
     }
 
-    if (allowRegistryProps && snapGfxAccel && snapMask != kFeatNone) {
+    if (allowRegistryProps) {
         OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
         if (accelMatch != nullptr) {
             OSIterator* iter = IOService::getMatchingServices(accelMatch);
@@ -1216,7 +1176,7 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
                     UInt32 curDev = 0;
                     UInt16 curVen = 0;
                     UInt16 curSys = 0;
-                    IOPCIDevice* pci = findAmdRenoirParentPci(service, curDev, curVen, curSys);
+                    IOPCIDevice* pci = findAmdIgpuParentPci(service, curDev, curVen, curSys);
                     if (pci == nullptr) {
                         continue;
                     }
@@ -1226,25 +1186,21 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
                     if (snapFilterSys && curSys != snapTargetSys) {
                         continue;
                     }
-                    populateAcceleratorNodeProperties(service, curDev, apertureMB);
-                    tunedAccels++;
-                    if (snapFastBoot) {
-                        break;
+                    if (snapGfxAccel) {
+                        populateAcceleratorNodeProperties(service, curDev, apertureMB);
+                        tunedAccels++;
+                        if (snapFastBoot) {
+                            break;
+                        }
+                    } else {
+                        // gfx was switched off at runtime: drop any labels left on the accelerator.
+                        clearAcceleratorProperties(service, false);
                     }
                 }
                 iter->release();
             }
         }
     }
-
-    (void)forceReapply;
-    (void)snapSmooth;
-    (void)snapMetal;
-    (void)snapPower;
-    (void)snapThermal;
-    (void)snapAmoled;
-    (void)snapBattery;
-    (void)snapGfxHacks;
 
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
@@ -1258,9 +1214,9 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
         gConnCount = connCount;
         optAppliedTuning = true;
     }
-    if (allowRegistryProps && snapGfxAccel) {
-        gAccelNodeCount = tunedAccels;
-        optAppliedAccel = (tunedAccels > 0);
+    if (allowRegistryProps) {
+        gAccelNodeCount = snapGfxAccel ? tunedAccels : 0;
+        optAppliedAccel = snapGfxAccel && (tunedAccels > 0);
     }
     gBootApplyUs = getCurrentTimeMicros() - startUs;
     syncServiceStatusNode();
@@ -1268,15 +1224,13 @@ static void applyRegistryHintsWorker(void* arg, wait_result_t) {
     if (gOptLock != nullptr) {
         IORecursiveLockUnlock(gOptLock);
     }
+
+    thread_terminate(current_thread());
 }
 
-static void scheduleAsyncRegistrySync(bool forceReapply) {
+static void scheduleAsyncRegistrySync() {
     thread_t newThread = THREAD_NULL;
-    kern_return_t kr = kernel_thread_start(
-        applyRegistryHintsWorker,
-        forceReapply ? reinterpret_cast<void*>(1) : nullptr,
-        &newThread
-    );
+    kern_return_t kr = kernel_thread_start(applyRegistryHintsWorker, nullptr, &newThread);
     if (kr == KERN_SUCCESS && newThread != THREAD_NULL) {
         thread_deallocate(newThread);
     } else {
@@ -1291,7 +1245,7 @@ static void scheduleAsyncRegistrySync(bool forceReapply) {
     }
 }
 
-static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
+static void applyFramebufferAndIgpuHints() {
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
@@ -1312,9 +1266,9 @@ static void applyFramebufferAndIgpuHints(bool forceReapply = false) {
 
     // Run non-blocking PCI/GPU detection on a detached kernel thread so sysctl writes
     // and WindowServer rendering never stall.
-    scheduleAsyncRegistrySync(forceReapply);
+    scheduleAsyncRegistrySync();
 }
-void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_address_t slide, size_t size) {
+void nredOptProcessKext(void*, KernelPatcher&, size_t id, mach_vm_address_t slide, size_t size) {
     if (gOptLock != nullptr) {
         IORecursiveLockLock(gOptLock);
     }
@@ -1329,7 +1283,7 @@ void nredOptProcessKext(void*, KernelPatcher& patcher, size_t id, mach_vm_addres
     }
 
     if (!skipScan && gActiveFeatureMask != kFeatNone) {
-        scheduleAsyncRegistrySync(false);
+        scheduleAsyncRegistrySync();
     }
 }
 
@@ -1366,7 +1320,7 @@ PluginConfiguration ADDPR(config) {
         if (checkKernelArgument("-NRedOptOff")) {
             return;
         }
-        if (checkKernelArgument("-NRedOptEnableKextHook") && !checkKernelArgument("-NRedOptSkipKextHook")) {
+        if (checkKernelArgument("-NRedOptEnableKextHook")) {
             lilu.onKextLoadForce(
                 kTargetKexts,
                 arrsize(kTargetKexts),
@@ -1680,18 +1634,18 @@ bool NRedOptService::start(IOService* provider) {
     provider->joinPMtree(this);
     registerPowerDriver(this, kPowerStates, kNRedOptPowerStates);
 
-    applyFramebufferAndIgpuHints(false);
+    applyFramebufferAndIgpuHints();
 
     OSDictionary* fbMatch = IOService::serviceMatching("IOFramebuffer");
     if (fbMatch != nullptr) {
-        IOService::addMatchingNotification(
+        gFbNotifier = IOService::addMatchingNotification(
             gIOMatchedNotification,
             fbMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
                 if (optAppliedTuning && optAppliedAccel) {
                     return true;
                 }
-                applyFramebufferAndIgpuHints(false);
+                applyFramebufferAndIgpuHints();
                 return true;
             },
             nullptr
@@ -1701,14 +1655,14 @@ bool NRedOptService::start(IOService* provider) {
 
     OSDictionary* accelMatch = IOService::serviceMatching("IOAccelerator");
     if (accelMatch != nullptr) {
-        IOService::addMatchingNotification(
+        gAccelNotifier = IOService::addMatchingNotification(
             gIOMatchedNotification,
             accelMatch,
             [](void*, void*, IOService*, IONotifier*) -> bool {
                 if (optAppliedAccel) {
                     return true;
                 }
-                applyFramebufferAndIgpuHints(false);
+                applyFramebufferAndIgpuHints();
                 return true;
             },
             nullptr
@@ -1725,10 +1679,16 @@ IOReturn NRedOptService::setPowerState(unsigned long powerStateOrdinal, IOServic
         IORecursiveLockLock(gOptLock);
     }
     gPowerStateChanges++;
-    if (powerStateOrdinal == kNRedOptPowerStateOff && gActiveFeatureMask != kFeatNone && optBatterySave) {
-        gBatterySaveHits++;
-    } else if (powerStateOrdinal == kNRedOptPowerStateOn && gActiveFeatureMask != kFeatNone && optSleepFix) {
-        gWakeCount++;
+    if (powerStateOrdinal == kNRedOptPowerStateOff) {
+        gPowerSeenOff = true;
+        if (gActiveFeatureMask != kFeatNone && optBatterySave) {
+            gBatterySaveHits++;
+        }
+    } else if (powerStateOrdinal == kNRedOptPowerStateOn && gPowerSeenOff) {
+        gPowerSeenOff = false;
+        if (gActiveFeatureMask != kFeatNone && optSleepFix) {
+            gWakeCount++;
+        }
     }
     syncServiceStatusNode();
     if (gOptLock != nullptr) {
@@ -1742,7 +1702,14 @@ void NRedOptService::stop(IOService* provider) {
         IORecursiveLockLock(gOptLock);
     }
     unregisterNredOptSysctl();
-    releaseCachedRegistryRefsLocked();
+    if (gFbNotifier != nullptr) {
+        gFbNotifier->remove();
+        gFbNotifier = nullptr;
+    }
+    if (gAccelNotifier != nullptr) {
+        gAccelNotifier->remove();
+        gAccelNotifier = nullptr;
+    }
     if (gService == this) {
         gService = nullptr;
     }

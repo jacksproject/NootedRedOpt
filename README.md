@@ -1,7 +1,7 @@
 # NootedRedOpt
 
 A small Lilu companion kext that runs next to [NootedRed](https://github.com/ChefKissInc/NootedRed) on macOS Tahoe
-(Darwin 25) for an AMD Ryzen 7 7730U laptop (PCI device IDs `0x15E7` / `0x1638`, Vega / GFX9 iGPU).
+(Darwin 25) for an AMD Ryzen 7 7730U laptop (PCI device IDs `0x15E7` Barcelo / `0x1638` Cezanne, Vega / GFX9 iGPU).
 
 ## What it actually does
 
@@ -62,7 +62,7 @@ Enable features with a comma-separated list in `boot-args`, or change them at ru
 
 ```bash
 sudo sysctl -w debug.nredopt="smooth,gfx"
-sudo sysctl -w debug.nredopt="off"      # remove all NRedOpt,* properties
+sudo sysctl -w debug.nredopt="off"      # remove all NRedOpt,* properties (needs -NRedOptApplyRegistryProps)
 ```
 
 | Token | Mask | Labels written |
@@ -74,18 +74,20 @@ sudo sysctl -w debug.nredopt="off"      # remove all NRedOpt,* properties
 | `sleep` (`wake`) | `0x010` | Re-writes the labels after system wake |
 | `verbose` (`debug`) | `0x020` | Extra kernel log output |
 | `thermal` | `0x040` | Thermal target labels |
-| `boot` (`fast`) | `0x080` | Cached registry lookups, boot labels |
+| `boot` (`fast`) | `0x080` | Boot labels; stops after the first matching device |
 | `amoled` (`oled`, `vivid`) | `0x100` | Colour and contrast labels |
-| `battery` (`eco`) | | Battery labels |
-| `gfxhacks` (`hacks`) | | Compositor labels |
-| `balanced` | `0x0d5` | `smooth,gfx,sleep,thermal,boot,battery` |
-| `max` (`all`) | `0x1df` | All feature tokens |
+| `battery` (`eco`) | `0x200` | Battery labels |
+| `gfxhacks` (`hacks`) | `0x400` | Compositor labels |
+| `balanced` | `0x2d5` | `smooth,gfx,sleep,thermal,boot,battery` |
+| `max` (`all`) | `0x7df` | All feature tokens |
 | `off` (`none`, `0`) | `0x000` | Remove all labels |
 
-A raw hex mask such as `nredopt=0x105` is also accepted.
+A raw hex mask can be given as `nredopt_mask=0x105` in `boot-args` (or as a token in the sysctl).
 
-Other arguments: `-NRedOptOff` (do not start), `-NRedOptVerbose`, `-NRedOptSubVendor=0x1043` and
-`-NRedOptSubSystem=0x....` (apply only on a matching board).
+Other arguments: `-NRedOptOff` (do not start), `-NRedOptVerbose`, `nredopt_subvendor=0x1043` and
+`nredopt_subsys=0x....` (apply only on a matching board). Arguments that carry a value must not start with a dash,
+because the kernel treats dash-prefixed arguments as plain on/off flags. The tunables `nredopt_queue`,
+`nredopt_tilemb` and `nredopt_sdmakb` only change the numbers shown in the status output.
 
 ## Inspect
 

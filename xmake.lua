@@ -2,7 +2,7 @@
 -- Copyright (c) 2026 Shahin Sharkar
 
 set_project("NootedRedOpt")
-set_version("1.0.2")
+set_version("1.0.3")
 set_xmakever("2.8.0")
 
 add_rules("mode.debug", "mode.release")
@@ -113,7 +113,7 @@ target("NootedRedOpt")
         "-DAPPLE",
         "-DNeXT",
         "-DPRODUCT_NAME=NootedRedOpt",
-        "-DMODULE_VERSION=1.0.2",
+        "-DMODULE_VERSION=1.0.3",
         "-DLILU_KEXT_VERSION=1.7.3",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
         "-DDEBUG=1",
@@ -136,7 +136,7 @@ target("NootedRedOpt")
         "-DAPPLE",
         "-DNeXT",
         "-DPRODUCT_NAME=NootedRedOpt",
-        "-DMODULE_VERSION=1.0.2",
+        "-DMODULE_VERSION=1.0.3",
         "-DLILU_KEXT_VERSION=1.7.3",
         "-D__PRIVATE_EXTERN__=__attribute__((visibility(\"hidden\")))",
         "-DNDEBUG=1",

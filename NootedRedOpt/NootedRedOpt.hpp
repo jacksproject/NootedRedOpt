@@ -1,6 +1,6 @@
 // NootedRedOpt.hpp
 // Complete header for NootedRedOpt companion kext targeting AMD Ryzen 7 7730U
-// (0x15E7 / 0x1638, Renoir/Green Sardine) on macOS Tahoe (Darwin 25).
+// (Barcelo 0x15E7 / Cezanne 0x1638) on macOS Tahoe (Darwin 25).
 // Copyright (c) 2026 Shahin Sharkar
 
 #ifndef NOOTEDREDOPT_HPP
@@ -37,7 +37,7 @@
 #endif
 
 #ifndef MODULE_VERSION
-#define MODULE_VERSION 1.0.2
+#define MODULE_VERSION 1.0.3
 #endif
 
 #ifndef xStringify
